@@ -105,7 +105,7 @@ pub(super) fn font_box(
     shown_as: Option<&str>,
 ) -> Option<String> {
     let options =
-        crate::widgets::FontComboOptions { id, width: 220.0, current, items, recent: &[], preview: Some(preview), tip: tl!("Font"), shown_as };
+        crate::widgets::FontComboOptions { id, width: 220.0, current, items, recent: &[], cjk: &[], preview: Some(preview), tip: tl!("Font"), shown_as };
     crate::widgets::font_combo_with_recent_hint(ui, options)
 }
 

@@ -349,6 +349,9 @@ pub struct UiState {
     /// Headings whose sub-headings the Navigation pane hides (#1997); per session, not saved.
     #[serde(skip)]
     pub nav_collapsed: std::collections::HashSet<wordcraft_doc::Path>,
+    /// The heading section being dragged in the Navigation pane, as its paragraph path; never saved.
+    #[serde(skip)]
+    pub nav_drag: Option<Vec<u32>>,
     pub show_discord: bool,
     /// User name (File › Options) for comments and tracked changes. `None` (no saved name) keeps
     /// the default; a saved empty name stays empty (#4368).
@@ -511,6 +514,7 @@ impl Default for UiState {
             pane_places: Default::default(),
             pane_order: Vec::new(),
             nav_collapsed: Default::default(),
+            nav_drag: None,
             show_discord: true,
             author: None,
             window: None,

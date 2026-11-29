@@ -262,6 +262,7 @@ fn content(app: &mut WordApp, ui: &mut egui::Ui, t: &Tokens, preview_on_hover: b
         let font = app.previews.font_shown(&font);
         let fams = app.previews.families();
         let recent: Vec<String> = app.ui.recent_fonts.iter().map(|f| app.previews.font_shown(f)).collect();
+        let cjk = app.previews.east_asian_families();
         let prev = app.previews.font_preview_fn();
         let _ = widgets::take_hover(ui.ctx());
         let options = widgets::FontComboOptions {
@@ -270,6 +271,7 @@ fn content(app: &mut WordApp, ui: &mut egui::Ui, t: &Tokens, preview_on_hover: b
             current: &font,
             items: &fams,
             recent: &recent,
+            cjk: &cjk,
             preview: Some(&*prev),
             tip: tl!("Font"),
             shown_as: warning.as_deref(),

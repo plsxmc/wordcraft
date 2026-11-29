@@ -72,9 +72,8 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
             }
         }
         _ => {
-            let caret = app.session.sel.focus.clone();
             let items = nav_headings(&app.session.doc);
-            let current = items.iter().rposition(|(path, ..)| *path <= caret.path);
+            let current = nav_current(&items, &app.session.sel);
             if items.is_empty() {
                 ui.label(egui::RichText::new(tl!("Create an interactive outline of your document.\n\nIt's a great way to keep track of where you are or quickly move your content around.\n\nTo get started, go to the Home tab and apply Heading styles to the headings in your document.")).weak());
             }
@@ -83,27 +82,123 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
             let collapsed_flags: Vec<bool> = items.iter().enumerate().map(|(i, (p, _, _))| has_children[i] && app.ui.nav_collapsed.contains(p)).collect();
             let levels: Vec<u8> = items.iter().map(|(_, lv, _)| *lv).collect();
             let visible = visible_headings(&levels, &collapsed_flags);
-            for (i, (path, lv, txt)) in items.into_iter().enumerate() {
+            // A section can be dragged onto another heading to move it there (issue #1199).
+            let mut rows: Vec<(Path, u8, egui::Rect)> = Vec::new();
+            let mut edits: Vec<(&'static str, Path)> = Vec::new();
+            for (i, (path, lv, txt)) in items.iter().enumerate() {
                 if !visible[i] {
                     continue;
                 }
                 let collapsed = collapsed_flags[i];
-                let (toggle, r) = nav_heading(ui, lv, &txt, current == Some(i), has_children[i].then_some(collapsed));
+                let (toggle, r) = nav_heading(ui, *lv, txt, current == Some(i), has_children[i].then_some(collapsed));
+                rows.push((path.clone(), *lv, r.rect));
                 if toggle {
-                    if !app.ui.nav_collapsed.remove(&path) {
-                        app.ui.nav_collapsed.insert(path);
+                    if !app.ui.nav_collapsed.remove(path) {
+                        app.ui.nav_collapsed.insert(path.clone());
                     }
-                } else if r.clicked() {
-                    let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path, off: 0 }}));
+                } else if r.clicked() && !r.dragged() {
+                    let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
                     // Align the chosen heading's page immediately against this pane, rather
                     // than the indeterminate minimum movement from scroll_to_rect.
                     app.canvas.nav_to_caret = true;
                     app.canvas.scroll_to_caret = false;
                     app.canvas.want_focus = true;
                 }
+                // Right-click: the same outline edits Word's Outlining tab offers, on this heading.
+                r.context_menu(|ui| {
+                    if ui.button(tl!("Select Section")).clicked() {
+                        edits.push(("nav.select", path.clone()));
+                        ui.close();
+                    }
+                    if ui.button(tl!("Copy Section")).clicked() {
+                        edits.push(("nav.copy", path.clone()));
+                        ui.close();
+                    }
+                    if ui.button(tl!("Cut Section")).clicked() {
+                        edits.push(("nav.cut", path.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(tl!("Promote")).clicked() {
+                        edits.push(("nav.promote", path.clone()));
+                        ui.close();
+                    }
+                    if ui.button(tl!("Demote")).clicked() {
+                        edits.push(("nav.demote", path.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(tl!("Delete Section")).clicked() {
+                        edits.push(("nav.remove", path.clone()));
+                        ui.close();
+                    }
+                });
+                if r.drag_started() {
+                    app.ui.nav_drag = Some(path.0.clone());
+                }
             }
+            // Draw the landing line and drop the section when the pointer is released here.
+            let viewport = ui.clip_rect();
+            let pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+            let landing = app.ui.nav_drag.as_ref().and(pointer).and_then(|p| outline_landing(&rows, viewport, p));
+            if let Some((_, y)) = &landing
+                && let (Some(first), Some(last)) = (rows.first(), rows.last())
+            {
+                ui.painter().hline(first.2.min.x..=last.2.max.x, *y, Stroke::new(2.0, Tokens::get(ui.ctx()).accent));
+            }
+            let dropped = ui.input(|i| i.pointer.any_released());
+            if dropped {
+                if let (Some(from), Some((at, _))) = (app.ui.nav_drag.take(), landing) {
+                    let _ = app.run("nav.move", json!({"path": from, "before": at}));
+                }
+            }
+            apply_nav_edits(app, edits);
         }
     });
+}
+
+/// Run the commands queued by the heading context menu. The menu takes focus away from the
+/// document canvas; after a section edit (especially Select Section) the keyboard must come back
+/// to the canvas so Command+C copies the selection (V1.12 bug).
+fn apply_nav_edits(app: &mut WordApp, edits: Vec<(&'static str, Path)>) {
+    for (cmd, path) in edits {
+        let _ = app.run(cmd, json!({"path": path.0}));
+        app.canvas.want_focus = true;
+    }
+}
+
+/// The heading the Navigation pane marks as current. A range selection begins in the section the
+/// user is working in; using its focus would mark the *next* section when a whole section was
+/// selected up to the next heading's start (V1.4 bug).
+fn nav_current(items: &[(Path, u8, String)], sel: &wordcraft_engine::Selection) -> Option<usize> {
+    let start = sel.ordered().0;
+    items.iter().rposition(|(path, ..)| *path <= start.path)
+}
+
+/// Where a section dropped at `pos` lands: the heading it goes in front of, and the line to draw.
+/// `None` (the end of the container) is a `null` before-parameter for `nav.move`.
+fn outline_landing(rows: &[(Path, u8, egui::Rect)], viewport: egui::Rect, pos: egui::Pos2) -> Option<(serde_json::Value, f32)> {
+    if !viewport.contains(pos) || rows.is_empty() {
+        return None;
+    }
+    let (top, bottom) = (rows.first()?.2, rows.last()?.2);
+    if pos.y < top.min.y {
+        return Some((json!(rows[0].0.0), top.min.y));
+    }
+    if pos.y > bottom.max.y {
+        return Some((serde_json::Value::Null, bottom.max.y));
+    }
+    let (i, (_, _, rect)) = rows.iter().enumerate().find(|(_, (_, _, r))| r.contains(pos))?;
+    if pos.y <= rect.center().y {
+        return Some((json!(rows[i].0.0), rect.min.y));
+    }
+    // Past this heading's section: the next heading at the same or a shallower level.
+    let level = rows[i].1;
+    let next = rows.iter().enumerate().skip(i + 1).find(|(_, (_, l, _))| *l <= level);
+    match next {
+        Some((j, (p, _, _))) => Some((json!(p.0), rows[j].2.min.y)),
+        None => Some((serde_json::Value::Null, bottom.max.y)),
+    }
 }
 
 /// Which headings the pane shows: those under a collapsed heading (every following heading
@@ -124,7 +219,8 @@ pub(super) fn visible_headings(levels: &[u8], collapsed: &[bool]) -> Vec<bool> {
 }
 
 /// The body's headings (paragraphs with an outline level) in document order, as (path, level,
-/// text). A numbered heading starts with the number it shows (`2.1 Method`), as in Word.
+/// text). A numbered heading starts with the number it shows (`2.1 Method`), as in Word. A
+/// heading whose text is empty still appears when its automatic number is visible.
 pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
     // Every numbered paragraph advances the list counters, headings or not.
     let mut counters = Counters::default();
@@ -140,11 +236,17 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
             .and_then(|n| counters.next_label(&doc.numbering, n.num, n.level))
             .filter(|(label, def)| !label.is_empty() && !matches!(def.format, NumFormat::Bullet | NumFormat::None));
         if let Some(lv) = rp.outline_level {
+            if rp.style.starts_with("TOC") {
+                continue;
+            }
             let txt = p.plain_text().trim().to_string();
-            if txt.is_empty() || rp.style.starts_with("TOC") {
+            // Word still lists a heading that has no words but does have a visible automatic
+            // number. Only an empty heading with nothing to show is left out.
+            if txt.is_empty() && number.is_none() {
                 continue;
             }
             let txt = match number {
+                Some((label, _)) if txt.is_empty() => label,
                 Some((label, def)) if def.suffix == LevelSuffix::Nothing => format!("{label}{txt}"),
                 Some((label, _)) => format!("{label} {txt}"),
                 None => txt,
@@ -182,9 +284,79 @@ pub(super) fn nav_heading(ui: &mut Ui, level: u8, text: &str, selected: bool, co
             // The trailing grow atom takes the spare width, so the text starts flush left
             // under its parent instead of centred, as in Word (#1199). A minimum height
             // keeps short headings on one row; a wrapped one becomes as tall as it needs.
-            egui::Button::selectable(selected, (label, egui::Atom::grow())).wrap().min_size(vec2(width, ui.spacing().interact_size.y)),
+            egui::Button::selectable(selected, (label, egui::Atom::grow())).wrap().sense(egui::Sense::click_and_drag()).min_size(vec2(width, ui.spacing().interact_size.y)),
         );
         (toggled, r)
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_nav_edits, nav_current, nav_headings};
+    use crate::{Services, WordApp};
+    use serde_json::json;
+    use wordcraft_doc::{Document, Path, Pos};
+    use wordcraft_engine::{Selection, Session};
+
+    fn items() -> Vec<(Path, u8, String)> {
+        vec![
+            (Path::top(0), 1, "One".into()),
+            (Path::top(4), 1, "Two".into()),
+        ]
+    }
+
+    #[test]
+    fn a_nav_context_menu_edit_returns_focus_to_the_canvas() {
+        // The context menu lives in the Navigation pane. Without handing focus back, the
+        // platform Copy event never reaches the canvas, so Command+C cannot copy the selection.
+        let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+        app.canvas.focused = false;
+        app.canvas.want_focus = false;
+        apply_nav_edits(&mut app, vec![("nav.select", Path::top(0))]);
+        assert!(app.canvas.want_focus, "Select Section must put the keyboard back in the document");
+    }
+
+    #[test]
+    fn a_whole_section_selection_stays_on_its_heading() {
+        // V1.4 bug: nav.select ended at the next heading's start, so the pane highlighted "Two".
+        let sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(4, 0) };
+        assert_eq!(nav_current(&items(), &sel), Some(0));
+    }
+
+    #[test]
+    fn a_caret_still_follows_its_heading() {
+        let sel = Selection::caret(Pos::body(4, 0));
+        assert_eq!(nav_current(&items(), &sel), Some(1));
+    }
+
+    fn numbered_session(text: &str, numbered: bool) -> Session {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": text})).unwrap();
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        if numbered {
+            s.run("para.numbering", &json!({"kind": "outline"})).unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn a_numbered_heading_with_no_text_appears_in_the_navigation_pane() {
+        // The paragraph looks empty in the document, but Word still shows its automatic number
+        // in the Navigation pane. Hiding it made the outline tree jump over a real heading.
+        let s = numbered_session("\nAfter", true);
+        let items = nav_headings(&s.doc);
+        assert_eq!(items.len(), 1, "the empty numbered heading must still be listed: {items:?}");
+        assert_eq!(items[0].0, Path::top(0));
+        assert_eq!(items[0].1, 0);
+        assert!(!items[0].2.trim().is_empty(), "the list label should be shown");
+        assert!(!items[0].2.contains("After"));
+    }
+
+    #[test]
+    fn an_empty_heading_without_a_number_is_still_hidden() {
+        let s = numbered_session("\nAfter", false);
+        assert!(nav_headings(&s.doc).is_empty(), "an empty unnumbered heading has nothing to show");
+    }
 }

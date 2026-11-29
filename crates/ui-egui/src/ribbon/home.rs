@@ -68,6 +68,7 @@ pub(super) fn home(app: &mut WordApp, ui: &mut Ui) {
                 let font = app.previews.font_shown(&font);
                 let fams = app.previews.families();
                 let recent: Vec<String> = app.ui.recent_fonts.iter().map(|f| app.previews.font_shown(f)).collect();
+                let cjk = app.previews.east_asian_families();
                 let prev = app.previews.font_preview_fn();
                 if let Some(f) = crate::widgets::font_combo_with_recent_hint(
                     ui,
@@ -77,6 +78,7 @@ pub(super) fn home(app: &mut WordApp, ui: &mut Ui) {
                         current: &font,
                         items: &fams,
                         recent: &recent,
+                        cjk: &cjk,
                         preview: Some(&*prev),
                         tip: tl!("Font"),
                         shown_as: warning.as_deref(),

@@ -293,7 +293,9 @@ impl Previews {
                     ui.ctx().request_repaint();
                     return None;
                 }
-                let mut img = font_entry_image(name, ppp);
+                // A CJK font name without a CJK face is drawn by the UI text below, which has
+                // the installed CJK fallback, instead of as tofu in a Latin-only preview face.
+                let mut img = font_entry_image(name, ppp)?;
                 ink_mask(&mut img);
                 atlas.lock().atlas.add(ui.ctx(), frame, &key, img)
             });
@@ -441,20 +443,36 @@ pub fn ink_mask(img: &mut egui::ColorImage) {
 
 /// A font list entry: `name` in its own face, 244×22 pt. The face is read for the preview alone
 /// and dropped (#848): browsing the list used to load every family shown for good, so each trip
-/// through the Font box grew memory by tens of megabytes. A name the font has no glyphs for (a
-/// symbol font's), or a font that can't be read, shows in the default face.
-pub fn font_entry_image(name: &str, ppp: f32) -> egui::ColorImage {
+/// through the Font box grew memory by tens of megabytes. `None` means no available face draws
+/// every character, so the caller should paint the name with the UI text (and its CJK fallback)
+/// rather than in Latin Source Sans 3, which shows Chinese font names as tofu.
+pub fn font_entry_image(name: &str, ppp: f32) -> Option<egui::ColorImage> {
     let db = wordcraft_fonts::FontDb::global();
+    let chars: Vec<char> = name.chars().filter(|c| !c.is_whitespace()).collect();
     let face = db
         .preview_face(name)
-        .filter(|f| name.chars().filter(|c| !c.is_whitespace()).all(|c| f.covers(c)))
-        .unwrap_or_else(|| db.face(wordcraft_fonts::FALLBACK_FAMILY, "Regular"));
+        .filter(|f| chars.iter().all(|c| f.covers(*c)))
+        .or_else(|| cjk_preview_face(&db, &chars))
+        .or_else(|| (!chars.iter().any(|c| wordcraft_fonts::is_cjk(*c))).then(|| db.face(wordcraft_fonts::FALLBACK_FAMILY, "Regular")))?;
     // Rendered taller than the row and cut back to the drawn text: faces with tall line metrics
     // (Arabic, CJK) put their baseline well below a Latin face's, and a fixed 22 pt strip showed
     // only the top of their names.
     let img = wordcraft_render::render_text_line(&face, name, 13.0, 244.0, FONT_PREVIEW_RENDER_H, 2.0, ppp);
     let img = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_straight());
-    center_rows_on_ink(&img, (FONT_PREVIEW_H * ppp).round() as usize)
+    Some(center_rows_on_ink(&img, (FONT_PREVIEW_H * ppp).round() as usize))
+}
+
+/// The embedded Simplified Chinese face, when the build includes craft-fonts. It is read for the
+/// preview alone like any other face: no family is kept loaded just for browsing the list.
+fn cjk_preview_face(db: &wordcraft_fonts::FontDb, chars: &[char]) -> Option<Arc<wordcraft_fonts::FontFace>> {
+    if !chars.iter().any(|c| wordcraft_fonts::is_cjk(*c)) {
+        return None;
+    }
+    wordcraft_fonts::chinese_fonts()
+        .filter(|f| f.style == "Regular")
+        .map(|f| f.family)
+        .chain(std::iter::once("Noto Sans CJK SC"))
+        .find_map(|family| db.preview_face(family).filter(|f| chars.iter().all(|c| f.covers(*c))))
 }
 
 /// Height of a font-menu entry's picture, in points.
@@ -692,6 +710,17 @@ pub fn style_gallery(app: &mut WordApp, ui: &mut Ui, state: &Value) {
         ui.painter().with_clip_rect(r).galley(label_pos, galley, t.text);
         // Right-click a tile: the same style actions as the Styles pane.
         resp.context_menu(|ui| {
+            if ui.button(tl!("Select All Instances")).clicked() {
+                let _ = app.run("styles.selectAll", json!({"style": id}));
+                app.canvas.want_focus = true;
+                ui.close();
+            }
+            if ui.button(tl!("Reapply Style")).clicked() {
+                let _ = app.run("styles.reapply", json!({"style": id}));
+                app.canvas.want_focus = true;
+                ui.close();
+            }
+            ui.separator();
             if ui.button(tl!("Update to Match Selection")).clicked() {
                 let _ = app.run("styles.updateToMatch", json!({"style": id}));
                 ui.close();

@@ -1533,6 +1533,13 @@ impl Document {
                 budget.skipped
             );
         }
+        // A heading is a structural boundary: pasting it into another paragraph must not adopt
+        // that paragraph's style. Keep heading-bearing fragments as whole paragraphs, splitting
+        // the destination in the middle so both halves keep their own style (#1199). Ordinary
+        // inline text, pictures and text boxes keep the existing merge behaviour.
+        if fragment_has_heading(self, &blocks) {
+            return self.insert_heading_fragment(pos, blocks);
+        }
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()
@@ -1595,6 +1602,33 @@ impl Document {
         }
     }
 
+    /// Insert a heading-bearing fragment as standalone blocks. At a paragraph boundary they go
+    /// before or after the destination; in the middle the destination is split and the blocks go
+    /// between its two halves. Each half keeps the destination's paragraph style; each pasted
+    /// block keeps the source style and outline level.
+    fn insert_heading_fragment(&mut self, pos: &Pos, blocks: Vec<Block>) -> Result<Pos> {
+        let story = pos.story;
+        let target_len = self.para(story, &pos.path).map_or(0, Paragraph::len);
+        let at_start = pos.off == 0;
+        let at_end = pos.off >= target_len;
+        let mut idx = if at_start {
+            pos.path.last()
+        } else if at_end {
+            pos.path.last() + 1
+        } else {
+            self.split_paragraph(pos)?;
+            pos.path.last() + 1
+        };
+        let mut end = Pos { story, path: pos.path.clone(), off: 0 };
+        for block in blocks {
+            let path = pos.path.with_last(idx);
+            self.insert_block(story, &path, block)?;
+            end = Pos { story, path, off: self.para(story, &pos.path.with_last(idx)).map_or(0, Paragraph::len) };
+            idx += 1;
+        }
+        Ok(end)
+    }
+
     /// Replace every block of a story.
     pub fn set_story(&mut self, story: crate::StoryRef, blocks: Blocks) -> Result<()> {
         let s = self.story_mut(story)?;
@@ -1604,6 +1638,28 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// Whether a copied fragment carries a heading paragraph. Only these pastes need structural
+/// insertion; keeping this narrow preserves Word's ordinary inline paste for text and objects.
+fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
+    let mut found = false;
+    for b in blocks {
+        each_para(b, 0, &mut |p| {
+            if found {
+                return;
+            }
+            let resolved = doc.styles.resolve_para(&p.props);
+            let style = resolved.style.to_ascii_lowercase();
+            if !style.starts_with("toc") && resolved.outline_level.is_some_and(|l| l < 9) {
+                found = true;
+            }
+        });
+        if found {
+            break;
+        }
+    }
+    found
 }
 
 /// Take the drop cap (and its options) off a paragraph's properties.

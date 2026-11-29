@@ -83,6 +83,7 @@ pub fn templates(app: &mut WordApp, ui: &mut Ui, f: &mut TemplatesForm) -> bool 
     let (ok, cancel) = buttons(ui, tl!("OK"));
     if organizer {
         let back = TemplatesForm { message: String::new(), ..f.clone() };
+        let back = Dialog::Templates { form: Box::new(back) };
         app.dialog = Some(Dialog::Organizer { form: Box::new(OrganizerForm::read(app, Some(back))) });
         return true;
     }
@@ -108,16 +109,20 @@ pub struct OrganizerForm {
     /// The new name being typed (Rename…).
     pub rename: Option<String>,
     pub message: String,
-    /// Templates and Add-ins, to go back to on Close.
-    back: Option<Box<TemplatesForm>>,
+    /// The dialog to go back to on Close (Templates and Add-ins or Manage Styles).
+    back: Option<Box<Dialog>>,
 }
 
 impl OrganizerForm {
     /// Opens with the attached template (or the template typed in Templates and Add-ins) on the right.
-    pub fn read(app: &mut WordApp, back: Option<TemplatesForm>) -> OrganizerForm {
+    /// `back` is the dialog Close returns to; Manage Styles reuses this Organizer as its
+    /// Import/Export… button.
+    pub fn read(app: &mut WordApp, back: Option<Dialog>) -> OrganizerForm {
         app.dialog_pick = None;
-        let file =
-            back.as_ref().map(|b| b.path.trim().to_string()).or_else(|| app.session.doc.settings.attached_template.clone()).unwrap_or_default();
+        let file = match &back {
+            Some(Dialog::Templates { form }) => form.path.trim().to_string(),
+            _ => app.session.doc.settings.attached_template.clone().unwrap_or_default(),
+        };
         let mut f = OrganizerForm {
             file: String::new(),
             other: Vec::new(),
@@ -177,6 +182,7 @@ pub fn organizer(app: &mut WordApp, ui: &mut Ui, f: &mut OrganizerForm) -> bool 
         });
     };
     let mut copy = false;
+    let mut copy_to = false;
     let mut delete = false;
     let mut rename = false;
     let mut browse = false;
@@ -197,9 +203,11 @@ pub fn organizer(app: &mut WordApp, ui: &mut Ui, f: &mut OrganizerForm) -> bool 
         crate::rtl::vertical(ui, |ui| {
             ui.add_space(60.0);
             let w = vec2(96.0, 0.0);
-            // Point at the Document column (destination of copyFrom): left in LTR, right in RTL.
-            let copy_arrow = if crate::rtl::flows(ui) { "▶" } else { "◀" };
-            copy = ui.add_enabled(!f.right.is_empty(), egui::Button::new(format!("{copy_arrow} {}", tl!("Copy"))).min_size(w)).clicked();
+            // Import points at the Document column; Export points at the file column.
+            let import_arrow = if crate::rtl::flows(ui) { "▶" } else { "◀" };
+            let export_arrow = if crate::rtl::flows(ui) { "◀" } else { "▶" };
+            copy = ui.add_enabled(!f.right.is_empty(), egui::Button::new(format!("{import_arrow} {}", tl!("Import"))).min_size(w)).clicked();
+            copy_to = ui.add_enabled(!f.left.is_empty() && !f.file.is_empty(), egui::Button::new(format!("{} {export_arrow}", tl!("Export"))).min_size(w)).clicked();
             delete = ui.add_enabled(!left_builtin, egui::Button::new(tl!("Delete")).min_size(w)).clicked();
             rename = ui.add_enabled(!left_builtin, egui::Button::new(tl!("Rename…")).min_size(w)).clicked();
         });
@@ -219,6 +227,14 @@ pub fn organizer(app: &mut WordApp, ui: &mut Ui, f: &mut OrganizerForm) -> bool 
     if copy {
         let r = app.run("styles.copyFrom", json!({"path": f.file, "styles": [f.right]}));
         f.message = r.err().unwrap_or_default();
+    }
+    if copy_to {
+        let p = f.file.clone();
+        let selected = f.right.clone();
+        let r = app.run("styles.copyTo", json!({"path": p, "styles": [f.left]}));
+        f.message = r.err().unwrap_or_default();
+        f.load(app, &p);
+        f.right = selected;
     }
     if delete {
         let r = app.run("styles.delete", json!({"style": f.left}));
@@ -262,7 +278,7 @@ pub fn organizer(app: &mut WordApp, ui: &mut Ui, f: &mut OrganizerForm) -> bool 
     });
     if close {
         if let Some(back) = f.back.take() {
-            app.dialog = Some(Dialog::Templates { form: back });
+            app.dialog = Some(*back);
         }
         return true;
     }

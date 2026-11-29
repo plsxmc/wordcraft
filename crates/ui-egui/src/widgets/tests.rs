@@ -667,6 +667,84 @@ fn font_list_sections_skip_their_headings() {
     assert_eq!(highlight_row(1, 0), 1);
 }
 
+/// Chinese users should not have to scroll past hundreds of Latin families to reach 宋体: the
+/// CJK families get their own section between Recently Used and All Fonts.
+#[test]
+fn font_list_has_a_chinese_section_above_all_fonts() {
+    let items: Vec<String> = ["Arial", "Courier New"].map(String::from).to_vec();
+    let recent: Vec<String> = ["Georgia"].map(String::from).to_vec();
+    let cjk: Vec<String> = ["宋体", "微软雅黑"].map(String::from).to_vec();
+    fn names<'a>(items: &'a [String], recent: &'a [String], cjk: &'a [String], n: usize) -> Vec<String> {
+        let item = |k: usize| items.get(k);
+        (0..n)
+            .map(|k| match section_row_with_cjk(k, recent, cjk, &item) {
+                Some(Row::Heading(h)) => format!("[{h}]"),
+                Some(Row::Item(i)) => i.clone(),
+                None => "-".into(),
+            })
+            .collect()
+    }
+    assert_eq!(section_rows_with_cjk(1, 2, 2), 8);
+    assert_eq!(
+        names(&items, &recent, &cjk, 9),
+        [
+            "[Recently Used Fonts]",
+            "Georgia",
+            "[Chinese & East Asian Fonts]",
+            "宋体",
+            "微软雅黑",
+            "[All Fonts]",
+            "Arial",
+            "Courier New",
+            "-",
+        ]
+    );
+    // Highlight walks recent, then Chinese, then the full list, skipping all three headings.
+    assert_eq!(
+        [highlight_row_with_cjk(0, 1, 2), highlight_row_with_cjk(1, 1, 2), highlight_row_with_cjk(2, 1, 2), highlight_row_with_cjk(3, 1, 2)],
+        [1, 3, 4, 6]
+    );
+    // No recent families: the Chinese section still heads the list.
+    assert_eq!(section_rows_with_cjk(0, 2, 2), 6);
+    assert_eq!(
+        names(&items, &[], &cjk, 6),
+        ["[Chinese & East Asian Fonts]", "宋体", "微软雅黑", "[All Fonts]", "Arial", "Courier New"]
+    );
+}
+
+/// The dropdown itself, not just the row helpers, must draw the Chinese section when the app
+/// passes `Previews::east_asian_families()` in its options.
+#[test]
+fn font_combo_draws_the_chinese_section() {
+    fn has_text(shape: &egui::Shape, s: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == s,
+            egui::Shape::Vec(v) => v.iter().any(|x| has_text(x, s)),
+            _ => false,
+        }
+    }
+    let items: Vec<String> = ["Arial"].map(String::from).to_vec();
+    let cjk: Vec<String> = ["宋体"].map(String::from).to_vec();
+    let ctx = egui::Context::default();
+    let draw = |ui: &mut egui::Ui| {
+        font_combo_with_recent_hint(
+            ui,
+            FontComboOptions { id: "cjk_section", width: 150.0, current: "", items: &items, recent: &[], cjk: &cjk, preview: None, tip: "Font", shown_as: None },
+        );
+    };
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.memory_mut(|m| m.request_focus(ui.scope_id().with(("combo_edit", "cjk_section"))));
+        draw(ui);
+    })
+    .drop_without_applying_deltas();
+    let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    ctx.run_ui(egui::RawInput { events: vec![egui::Event::Text("a".into())], ..Default::default() }, draw)
+        .drop_without_applying_deltas();
+    let out = ctx.run_ui(egui::RawInput { events: vec![key(egui::Key::Backspace)], ..Default::default() }, draw);
+    assert!(out.shapes.iter().any(|c| has_text(&c.shape, "Chinese & East Asian Fonts")), "the heading is drawn");
+    out.drop_without_applying_deltas();
+}
+
 /// The field was rounded on all four corners and the arrow on none, so the two looked apart,
 /// and their borders stood side by side as a double-width divider. The field is rounded only
 /// on the left, the arrow only on the right, and the arrow's box lies under the field by one

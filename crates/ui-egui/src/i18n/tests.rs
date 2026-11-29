@@ -508,6 +508,44 @@ fn built_in_style_names_are_translated_for_display_and_user_styles_are_not() {
 }
 
 #[test]
+fn normal_style_uses_the_word_processing_term_in_chinese() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    // The shared catalog translates "Normal" as "正常" for general UI use. Word processing
+    // calls the built-in paragraph style "正文"; the app catalog must win here.
+    assert_eq!(tr(zh, "Normal"), "正文");
+    let sheet = wordcraft_doc::StyleSheet::builtin();
+    let normal = sheet.get("Normal").unwrap();
+    set_current(zh);
+    assert_eq!(style_name(normal), "正文");
+    set_current(Lang::EN);
+}
+
+#[test]
+fn chinese_font_section_is_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Chinese & East Asian Fonts"), "中文 / 东亚字体");
+}
+
+#[test]
+fn style_context_menu_entries_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Select All Instances"), "全选使用此样式的文本");
+    assert_eq!(tr(zh, "Reapply Style"), "重新应用样式");
+}
+
+#[test]
+fn heading_tool_entries_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Macros…"), "宏…");
+    assert_eq!(tr(zh, "Apply Heading Styles"), "套用标题样式");
+    assert_eq!(tr(zh, "Clean Manual Numbering"), "清理手动编号");
+}
+
+#[test]
 fn context_entries_override_only_their_context() {
     let fx = fixture_lang("x-fixture", "\tTitle\tTitle-FX\npreview\tTitle\tSample-FX\n");
     assert_eq!(tr(fx, "Title"), "Title-FX");

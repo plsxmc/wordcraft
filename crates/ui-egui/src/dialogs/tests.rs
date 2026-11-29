@@ -1090,6 +1090,45 @@ fn modify_style_font_box_finds_the_family() {
     assert_eq!(rc.font, wordcraft_doc::styles::HEADING_FONT);
 }
 
+/// Manage Styles' Import/Export… is the Organizer: copy styles from a document or template, then
+/// come back to the same Manage Styles list instead of dropping back to the document.
+#[test]
+fn manage_styles_import_export_opens_organizer_and_returns() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = app_with("Example");
+    app.dialog = Some(Dialog::ManageStyles { alphabetical: true, selected: "Normal".into() });
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).with_accessibility_check(false).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            if fonts {
+                show(app, &ctx);
+            } else {
+                crate::theme::install_fonts_for(&ctx, false);
+                fonts = true;
+            }
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Import/Export…").click();
+    h.run_steps(3);
+    assert!(matches!(h.state().dialog, Some(Dialog::Organizer { .. })), "Import/Export… opens the Organizer");
+    assert!(h.query_by_role_and_label(Role::Button, "◀ Import").is_some(), "file → document (import) is offered");
+    assert!(h.query_by_role_and_label(Role::Button, "Export ▶").is_some(), "document → file (export) is offered");
+    // The Organizer has both the title bar's close box and its own Close button; only the
+    // body button returns to the dialog that opened it.
+    let close =
+        h.query_all_by_role_and_label(Role::Button, "Close").max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y));
+    close.expect("the Organizer's Close button").click();
+    h.run_steps(3);
+    assert!(
+        matches!(h.state().dialog, Some(Dialog::ManageStyles { ref selected, .. }) if selected == "Normal"),
+        "Close returns to Manage Styles with its selection"
+    );
+}
+
 /// #2786: Define New Bullet's Font… is this Font dialog, opened on the bullet's formatting. OK
 /// hands the font, size and bold back to Define New Bullet without formatting the text;
 /// Cancel, and the title bar's close box, go back with the form as it was.

@@ -264,6 +264,41 @@ mod tests {
         a.session.doc.para_at(&focus).and_then(|p| p.props_of_char(off).bold).unwrap_or(false)
     }
 
+    /// V1.4 bug: Copy Section filled the session clipboard but not the system clipboard, because
+    /// only `edit.copy` / `edit.cut` reached the publish hook. `nav.select` must also leave a real
+    /// selection so Cmd+C can copy the section afterwards.
+    #[test]
+    fn copying_and_selecting_a_section_publishes_to_the_system_clipboard() {
+        let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, String, String, String)>::new()));
+        let sink = got.clone();
+        let mut a = app(Services {
+            set_clipboard_rich: Some(Box::new(move |t, h, r, m| {
+                sink.borrow_mut().push((t.to_string(), h.to_string(), r.to_string(), m.to_string()));
+                true
+            })),
+            ..Default::default()
+        });
+        a.ctx = Some(egui::Context::default());
+        a.run("document.setText", json!({"text": "One\none text\nTwo\ntwo text"})).unwrap();
+        for (i, n) in [(0, 1), (2, 1)] {
+            a.run("select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+            let cmd = format!("para.heading{n}");
+            a.run(&cmd, json!({})).unwrap();
+        }
+
+        a.run("nav.copy", json!({"path": [0]})).unwrap();
+        let copies = got.borrow().clone();
+        assert_eq!(copies.len(), 1, "nav.copy must publish to the system clipboard: {copies:?}");
+        assert!(copies[0].0.contains("one text") && !copies[0].0.contains("Two"), "{:?}", copies[0]);
+        assert!(!copies[0].1.is_empty(), "HTML must be published too");
+
+        a.run("nav.select", json!({"path": [0]})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        let copies = got.borrow().clone();
+        assert_eq!(copies.len(), 2, "Cmd+C after nav.select must copy the section");
+        assert!(copies[1].0.contains("one text") && !copies[1].0.contains("Two"), "{:?}", copies[1]);
+    }
+
     /// Ctrl+V (a paste event with the text) and the ribbon's Paste keep another program's
     /// formatting from the clipboard's HTML (#687); Keep Text Only doesn't.
     #[test]

@@ -106,7 +106,7 @@ pub fn combo(
     items: &[String],
     preview: Option<&dyn Fn(&mut Ui, &str) -> Response>,
 ) -> Option<String> {
-    combo_impl(ui, ComboOptions { id, width, current, items, recent: &[], preview, search: false, tip: "", shown_as: None })
+    combo_impl(ui, ComboOptions { id, width, current, items, recent: &[], cjk: &[], preview, search: false, tip: "", shown_as: None })
 }
 
 /// [`combo`] whose field and arrow show the hover hint `tip` (already translated).
@@ -119,7 +119,7 @@ pub fn combo_hint(
     preview: Option<&dyn Fn(&mut Ui, &str) -> Response>,
     tip: &str,
 ) -> Option<String> {
-    combo_impl(ui, ComboOptions { id, width, current, items, recent: &[], preview, search: false, tip, shown_as: None })
+    combo_impl(ui, ComboOptions { id, width, current, items, recent: &[], cjk: &[], preview, search: false, tip, shown_as: None })
 }
 
 /// What [`font_combo`] returns when its list's last entry, Add Font…, is chosen (#582): the
@@ -143,7 +143,7 @@ pub fn font_combo(
     items: &[String],
     preview: Option<&dyn Fn(&mut Ui, &str) -> Response>,
 ) -> Option<String> {
-    combo_impl(ui, ComboOptions { id, width, current, items, recent: &[], preview, search: true, tip: tl!("Font"), shown_as: None })
+    combo_impl(ui, ComboOptions { id, width, current, items, recent: &[], cjk: &[], preview, search: true, tip: tl!("Font"), shown_as: None })
 }
 
 /// [`font_combo`] with the `recent` families (most recent first) in a Recently Used Fonts
@@ -160,7 +160,7 @@ pub fn font_combo_with_recent(
     recent: &[String],
     preview: Option<&dyn Fn(&mut Ui, &str) -> Response>,
 ) -> Option<String> {
-    combo_impl(ui, ComboOptions { id, width, current, items, recent, preview, search: true, tip: tl!("Font"), shown_as: None })
+    combo_impl(ui, ComboOptions { id, width, current, items, recent, cjk: &[], preview, search: true, tip: tl!("Font"), shown_as: None })
 }
 
 /// [`font_combo_with_recent`] with a hover hint `tip` (already translated). With `shown_as`
@@ -172,6 +172,8 @@ pub struct FontComboOptions<'a> {
     pub current: &'a str,
     pub items: &'a [String],
     pub recent: &'a [String],
+    /// Chinese and other East Asian families, shown in their own section above All Fonts.
+    pub cjk: &'a [String],
     pub preview: Option<&'a dyn Fn(&mut Ui, &str) -> Response>,
     pub tip: &'a str,
     pub shown_as: Option<&'a str>,
@@ -187,6 +189,7 @@ pub fn font_combo_with_recent_hint(ui: &mut Ui, options: FontComboOptions<'_>) -
             current: options.current,
             items: options.items,
             recent: options.recent,
+            cjk: options.cjk,
             preview: options.preview,
             tip: options.tip,
             shown_as: options.shown_as,
@@ -210,6 +213,7 @@ struct ComboOptions<'a> {
     current: &'a str,
     items: &'a [String],
     recent: &'a [String],
+    cjk: &'a [String],
     preview: Option<&'a dyn Fn(&mut Ui, &str) -> Response>,
     search: bool,
     tip: &'a str,
@@ -386,7 +390,15 @@ fn handle_search_interactions(
 ///
 /// Finally, if `step != 0`, marks `s.moved = true`, adjusts `s.highlight` by `step` (+1 for Down, -1 for Up),
 /// and clamps `s.highlight` to the valid range across `recent_shown` and `s.matches`.
-fn update_search_matches(s: &mut ComboSearch, text: &str, items: &[String], recent_shown: &[String], current: &str, step: i32) {
+fn update_search_matches(
+    s: &mut ComboSearch,
+    text: &str,
+    items: &[String],
+    recent_shown: &[String],
+    cjk_shown: &[String],
+    current: &str,
+    step: i32,
+) {
     if !s.typed {
         if !s.query.is_empty() || s.matches.len() != items.len() || s.items_len != items.len() {
             s.matches = std::sync::Arc::new((0..items.len()).collect());
@@ -396,8 +408,10 @@ fn update_search_matches(s: &mut ComboSearch, text: &str, items: &[String], rece
         if !s.moved {
             if let Some(pos) = recent_shown.iter().position(|r| r == current) {
                 s.highlight = Some(pos);
-            } else if let Some(pos) = s.matches.iter().position(|&i| items.get(i).is_some_and(|it| it == current)) {
+            } else if let Some(pos) = cjk_shown.iter().position(|r| r == current) {
                 s.highlight = Some(recent_shown.len().saturating_add(pos));
+            } else if let Some(pos) = s.matches.iter().position(|&i| items.get(i).is_some_and(|it| it == current)) {
+                s.highlight = Some(recent_shown.len().saturating_add(cjk_shown.len()).saturating_add(pos));
             } else {
                 s.highlight = None;
             }
@@ -410,7 +424,7 @@ fn update_search_matches(s: &mut ComboSearch, text: &str, items: &[String], rece
             s.highlight = if s.matches.is_empty() { None } else { Some(0) };
         }
     }
-    let total_len = recent_shown.len().saturating_add(s.matches.len());
+    let total_len = recent_shown.len().saturating_add(cjk_shown.len()).saturating_add(s.matches.len());
     if total_len > 0 {
         let last = total_len.saturating_sub(1);
         if step != 0 {
@@ -436,14 +450,21 @@ fn update_search_matches(s: &mut ComboSearch, text: &str, items: &[String], rece
 /// returned as-is so an unchanged or uninstalled font is not replaced. When the text edit box has been
 /// cleared (`text.trim().is_empty()`) and the user has not explicitly moved the highlight via arrow keys
 /// (`!s.moved`), `text` is returned as-is.
-fn pick_highlighted_font(s: &ComboSearch, text: &str, items: &[String], recent_shown: &[String]) -> String {
+fn pick_highlighted_font(s: &ComboSearch, text: &str, items: &[String], recent_shown: &[String], cjk_shown: &[String]) -> String {
     if !s.typed && !s.moved {
         return text.to_string();
     }
     let Some(hl) = s.highlight else {
         return text.to_string();
     };
-    let picked = recent_shown.get(hl).or_else(|| hl.checked_sub(recent_shown.len()).and_then(|k| s.matches.get(k)).and_then(|&i| items.get(i)));
+    let picked = recent_shown
+        .get(hl)
+        .or_else(|| hl.checked_sub(recent_shown.len()).and_then(|k| cjk_shown.get(k)))
+        .or_else(|| {
+            hl.checked_sub(recent_shown.len().saturating_add(cjk_shown.len()))
+                .and_then(|k| s.matches.get(k))
+                .and_then(|&i| items.get(i))
+        });
     match picked {
         Some(name) if !text.trim().is_empty() || s.moved => name.clone(),
         _ => text.to_string(),
@@ -466,7 +487,7 @@ fn missing_font_mark(ui: &Ui, resp: &egui::Response, current: &str, shown_as: Op
 /// keyboard selection, popup rows with recent and preview sections, an arrow and hint, and
 /// returns the chosen or committed text.
 fn combo_impl(ui: &mut Ui, options: ComboOptions<'_>) -> Option<String> {
-    let ComboOptions { id, width, current, items, recent, preview, search, tip, shown_as } = options;
+    let ComboOptions { id, width, current, items, recent, cjk, preview, search, tip, shown_as } = options;
     let mut out = None;
     let edit_id = ui.scope_id().with(("combo_text", id));
     let te_id = ui.scope_id().with(("combo_edit", id));
@@ -517,15 +538,17 @@ fn combo_impl(ui: &mut Ui, options: ComboOptions<'_>) -> Option<String> {
         // the top for the next time the list opens, not under the pointer.
         let frozen_id = search_id.with("recent_frozen");
         let menu_recent: Vec<String> = ui.data(|d| d.get_temp(frozen_id)).unwrap_or_else(|| recent.to_vec());
-        // The recent section shows while nothing is typed; a query lists its matches only.
+        let menu_cjk: Vec<String> = cjk.to_vec();
+        // The recent and Chinese sections show while nothing is typed; a query lists matches only.
         let recent_shown: &[String] = if !s.typed || text.trim().is_empty() { &menu_recent } else { &[] };
+        let cjk_shown: &[String] = if !s.typed || text.trim().is_empty() { &menu_cjk } else { &[] };
         let mut regain_focus = false;
         let list_id = search_id.with("list");
         if s.open {
             egui::Popup::open_id(ui.ctx(), list_id);
-            update_search_matches(&mut s, &text, items, recent_shown, current, step);
+            update_search_matches(&mut s, &text, items, recent_shown, cjk_shown, current, step);
             if enter {
-                out = Some(pick_highlighted_font(&s, &text, items, recent_shown));
+                out = Some(pick_highlighted_font(&s, &text, items, recent_shown, cjk_shown));
                 s.open = false;
             } else if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab)) {
                 s.open = false;
@@ -574,7 +597,7 @@ fn combo_impl(ui: &mut Ui, options: ComboOptions<'_>) -> Option<String> {
             let total = section_rows(0, items.len());
             let list = |ui: &mut Ui, range: std::ops::Range<usize>, ()| {
                 let picked =
-                    draw_rows(ui, RowDrawOptions { width, current, range, row: &row, highlight: None, preview, row_height: row_h, recent_rows: 0 });
+                    draw_rows(ui, RowDrawOptions { width, current, range, row: &row, highlight: None, preview, row_height: row_h, recent_rows: 0, cjk_rows: 0 });
                 if picked.is_some() {
                     ui.close();
                 }
@@ -592,11 +615,11 @@ fn combo_impl(ui: &mut Ui, options: ComboOptions<'_>) -> Option<String> {
                 d.remove::<Vec<String>>(frozen_id);
             }
         });
-        let n = section_rows(recent_shown.len(), s.matches.len());
+        let n = section_rows_with_cjk(recent_shown.len(), cjk_shown.len(), s.matches.len());
         if s.open && n > 0 {
             let matches = s.matches.clone();
             let scroll = reveal.then_some((s.offset, s.view_h));
-            let lit = s.highlight.map(|hl| highlight_row(hl, recent_shown.len()));
+            let lit = s.highlight.map(|hl| highlight_row_with_cjk(hl, recent_shown.len(), cjk_shown.len()));
             // A list of a new length is sized again (an area keeps its last size, so a list that
             // once held one match stayed one row tall). That pass draws nothing, so it is
             // discarded and the frame drawn again, as egui does for its own sizing passes.
@@ -611,10 +634,20 @@ fn combo_impl(ui: &mut Ui, options: ComboOptions<'_>) -> Option<String> {
                 egui::Frame::popup(ui.style())
                     .show(ui, |ui| {
                         let item = |k: usize| matches.get(k).and_then(|&i| items.get(i));
-                        let row = |k: usize| section_row(k, recent_shown, &item);
+                        let row = |k: usize| section_row_with_cjk(k, recent_shown, cjk_shown, &item);
                         let (mut picked, offset, view_h) = list_rows(
                             ui,
-                            RowListOptions { width, current, n, row: &row, highlight: lit, scroll, preview, recent_rows: recent_shown.len() },
+                            RowListOptions {
+                                width,
+                                current,
+                                n,
+                                row: &row,
+                                highlight: lit,
+                                scroll,
+                                preview,
+                                recent_rows: recent_shown.len(),
+                                cjk_rows: cjk_shown.len(),
+                            },
                         );
                         if !s.typed {
                             ui.separator();
@@ -679,6 +712,7 @@ pub fn combo_list(ui: &mut Ui, width: f32, current: &str, items: &[String], prev
             scroll: None,
             preview,
             recent_rows: 0,
+            cjk_rows: 0,
         },
     )
     .0
@@ -693,36 +727,88 @@ pub(super) enum Row<'a> {
 /// Rows in a list of `n` entries headed by `recent` recent ones: the two headings and the recent
 /// entries come on top when there are any.
 pub(super) fn section_rows(recent: usize, n: usize) -> usize {
-    if recent == 0 { n } else { n.saturating_add(recent).saturating_add(2) }
+    section_rows_with_cjk(recent, 0, n)
+}
+
+/// Rows in a list of `n` entries, with optional Recently Used and Chinese/East Asian sections
+/// before All Fonts. With neither section the rows are just the items.
+pub(super) fn section_rows_with_cjk(recent: usize, cjk: usize, n: usize) -> usize {
+    if recent == 0 && cjk == 0 {
+        return n;
+    }
+    n.saturating_add(recent)
+        .saturating_add(cjk)
+        .saturating_add(usize::from(recent > 0))
+        .saturating_add(usize::from(cjk > 0))
+        .saturating_add(1) // All Fonts heading
 }
 
 /// Row `k` of a list headed by the `recent` families: Recently Used Fonts, those families, All
 /// Fonts, then `item(0..)`. Without recent families the rows are the items.
 pub(super) fn section_row<'a>(k: usize, recent: &'a [String], item: &dyn Fn(usize) -> Option<&'a String>) -> Option<Row<'a>> {
-    if recent.is_empty() {
+    section_row_with_cjk(k, recent, &[], item)
+}
+
+/// Row `k` with both prefix sections: Recently Used, Chinese/East Asian, All Fonts, then items.
+pub(super) fn section_row_with_cjk<'a>(
+    k: usize,
+    recent: &'a [String],
+    cjk: &'a [String],
+    item: &dyn Fn(usize) -> Option<&'a String>,
+) -> Option<Row<'a>> {
+    if recent.is_empty() && cjk.is_empty() {
         return item(k).map(Row::Item);
     }
+    let mut k = k;
+    if !recent.is_empty() {
+        if k == 0 {
+            return Some(Row::Heading(tl!("Recently Used Fonts")));
+        }
+        if let Some(r) = recent.get(k - 1) {
+            return Some(Row::Item(r));
+        }
+        k -= recent.len() + 1;
+    }
+    if !cjk.is_empty() {
+        if k == 0 {
+            return Some(Row::Heading(tl!("Chinese & East Asian Fonts")));
+        }
+        if let Some(c) = cjk.get(k - 1) {
+            return Some(Row::Item(c));
+        }
+        k -= cjk.len() + 1;
+    }
     if k == 0 {
-        return Some(Row::Heading(tl!("Recently Used Fonts")));
-    }
-    if let Some(r) = recent.get(k.saturating_sub(1)) {
-        return Some(Row::Item(r));
-    }
-    if k == recent.len().saturating_add(1) {
         return Some(Row::Heading(tl!("All Fonts")));
     }
-    item(k.saturating_sub(recent.len()).saturating_sub(2)).map(Row::Item)
+    item(k - 1).map(Row::Item)
 }
 
 /// The row of entry `entry` in a list headed by `recent` recent families ([`section_row`]).
+#[cfg(test)]
 pub(super) fn highlight_row(entry: usize, recent: usize) -> usize {
-    if recent == 0 {
-        entry
-    } else if entry < recent {
-        entry.saturating_add(1)
-    } else {
-        entry.saturating_add(2)
+    highlight_row_with_cjk(entry, recent, 0)
+}
+
+/// The row of entry `entry` among the recent, Chinese and full-list entries, skipping headings.
+pub(super) fn highlight_row_with_cjk(entry: usize, recent: usize, cjk: usize) -> usize {
+    if recent == 0 && cjk == 0 {
+        return entry;
     }
+    if entry < recent {
+        return entry + 1;
+    }
+    let e = entry - recent;
+    if e < cjk {
+        return recent.saturating_add(usize::from(recent > 0)).saturating_add(1).saturating_add(e);
+    }
+    let p = e - cjk;
+    recent
+        .saturating_add(usize::from(recent > 0))
+        .saturating_add(cjk)
+        .saturating_add(usize::from(cjk > 0))
+        .saturating_add(1)
+        .saturating_add(p)
 }
 
 /// A section heading's row of `size`: dim text, a rule across the list above it after the
@@ -752,17 +838,29 @@ struct RowDrawOptions<'rows, 'text> {
     row_height: f32,
     /// How many recent families head the list (0 without the section).
     recent_rows: usize,
+    /// How many Chinese families head the list after the recent ones.
+    cjk_rows: usize,
 }
 
 fn draw_rows(ui: &mut Ui, options: RowDrawOptions<'_, '_>) -> Option<String> {
-    let RowDrawOptions { width, current, range, row, highlight, preview, row_height: row_h, recent_rows } = options;
+    let RowDrawOptions { width, current, range, row, highlight, preview, row_height: row_h, recent_rows, cjk_rows } = options;
     let mut out = None;
     let tokens = Tokens::get(ui.ctx());
     let (fill, accent) = (tokens.checked, tokens.accent);
     ui.set_min_width(width + 60.0);
-    // A family in Recently Used is marked there only: marked again under All Fonts it would look as
-    // if two were chosen.
-    let current_is_recent = (1..=recent_rows).any(|k| matches!(row(k), Some(Row::Item(r)) if r == current));
+    // A family shown in Recent or Chinese is marked there only: marked again under All Fonts it
+    // would look as if two were chosen.
+    let prefixes = recent_rows.saturating_add(cjk_rows);
+    let all_heading = if prefixes == 0 {
+        usize::MAX
+    } else {
+        prefixes.saturating_add(usize::from(recent_rows > 0)).saturating_add(usize::from(cjk_rows > 0))
+    };
+    let current_is_prefixed = if all_heading == usize::MAX {
+        false
+    } else {
+        (0..all_heading).any(|k| matches!(row(k), Some(Row::Item(r)) if r == current))
+    };
     for k in range {
         let it = match row(k) {
             Some(Row::Item(it)) => it,
@@ -779,8 +877,8 @@ fn draw_rows(ui: &mut Ui, options: RowDrawOptions<'_, '_>) -> Option<String> {
                     let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
                     ui.painter().rect_filled(r, 3.0, fill);
                 }
-                let in_all_fonts = recent_rows > 0 && k > recent_rows.saturating_add(1);
-                if it == current && !(in_all_fonts && current_is_recent) {
+                let in_all_fonts = k > all_heading;
+                if it == current && !(in_all_fonts && current_is_prefixed) {
                     let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
                     ui.painter().rect_filled(r, 3.0, fill);
                     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, row_h)), 1.5, accent);
@@ -818,10 +916,11 @@ struct RowListOptions<'rows, 'text> {
     scroll: Option<(f32, f32)>,
     preview: Option<&'rows dyn Fn(&mut Ui, &str) -> Response>,
     recent_rows: usize,
+    cjk_rows: usize,
 }
 
 fn list_rows(ui: &mut Ui, options: RowListOptions<'_, '_>) -> (Option<String>, f32, f32) {
-    let RowListOptions { width, current, n, row, highlight, scroll, preview, recent_rows } = options;
+    let RowListOptions { width, current, n, row, highlight, scroll, preview, recent_rows, cjk_rows } = options;
     let mut out = None;
     let row_h = if preview.is_some() { COMBO_PREVIEW_ROW_H } else { ui.spacing().interact_size.y };
     let desired_h = (n as f32 * (row_h + ui.spacing().item_spacing.y)).min(420.0);
@@ -844,7 +943,7 @@ fn list_rows(ui: &mut Ui, options: RowListOptions<'_, '_>) -> (Option<String>, f
         area = area.vertical_scroll_offset(offset.max(0.0));
     }
     let shown = area.show_rows(ui, row_h, n, |ui, range| {
-        if let Some(v) = draw_rows(ui, RowDrawOptions { width, current, range, row, highlight, preview, row_height: row_h, recent_rows }) {
+        if let Some(v) = draw_rows(ui, RowDrawOptions { width, current, range, row, highlight, preview, row_height: row_h, recent_rows, cjk_rows }) {
             out = Some(v);
         }
     });

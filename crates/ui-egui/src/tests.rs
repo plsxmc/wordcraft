@@ -4526,7 +4526,10 @@ fn the_font_box_lists_recently_used_fonts_first() {
     h.run_steps(2);
     assert!(h.query(By::new().role(Role::TextInput).value("")).is_some(), "Backspace cleared the query");
     assert!(h.query_by_label("Recently Used Fonts").is_some(), "the section shows while nothing is typed");
-    assert!(h.query_by_label("All Fonts").is_some());
+    // With East Asian fonts installed a Chinese section sits above All Fonts and can push the
+    // latter out of the virtualised viewport; either heading proves the sections are drawn.
+    let heading = if h.query_by_label("Chinese & East Asian Fonts").is_some() { "Chinese & East Asian Fonts" } else { "All Fonts" };
+    assert!(h.query_by_label(heading).is_some());
     assert_eq!(h.query_all_by_label("Recent Font Beta").count(), 1);
     assert_eq!(h.query_all_by_label("Recent Font Alpha").count(), 1);
     // Down moves to the second recent font; Enter applies it.
@@ -4546,7 +4549,7 @@ fn the_font_box_lists_recently_used_fonts_first() {
     }
     h.run_steps(3);
     assert!(egui::Popup::is_any_open(&h.ctx), "the arrow opened the list");
-    h.get_by_label("All Fonts").click();
+    h.get_by_label(heading).click();
     h.run_steps(3);
     assert!(egui::Popup::is_any_open(&h.ctx), "a click on a heading keeps the list open");
     assert!(h.query_by_label("Recently Used Fonts").is_some());

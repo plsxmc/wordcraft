@@ -264,9 +264,11 @@ impl WordApp {
             self.canvas.ime_interrupt_now = true;
         }
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
-        // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
-        // used to write it, so a Cut button deleted the words without copying them.
-        if matches!(id, "edit.copy" | "edit.cut")
+        // (the ribbon, a context menu, the native menu, Cmd+C/X, or the Navigation pane's
+        // Copy/Cut Section). The nav commands call `edit.copy`/`edit.cut` inside the engine, so
+        // only the outer command id reaches this hook. Without them the session clipboard fills
+        // but the system clipboard stays empty and nothing can be pasted (V1.4 bug).
+        if matches!(id, "edit.copy" | "edit.cut" | "nav.copy" | "nav.cut")
             && let Ok(v) = &r
             && let Some(ctx) = &ctx
         {

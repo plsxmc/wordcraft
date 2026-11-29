@@ -6,8 +6,11 @@ use super::*;
 fn font_menu_entries_leave_installed_families_unloaded() {
     let db = wordcraft_fonts::FontDb::global();
     let ink = |img: &egui::ColorImage| img.pixels.iter().filter(|p| p.r() < 128).count();
-    assert!(ink(&font_entry_image("Source Sans 3", 1.0)) > 20, "the bundled face draws");
-    assert!(ink(&font_entry_image("No Such Font 848", 1.0)) > 20, "an unknown font shows in the default face");
+    assert!(ink(&font_entry_image("Source Sans 3", 1.0).expect("the bundled face draws")) > 20, "the bundled face draws");
+    assert!(
+        ink(&font_entry_image("No Such Font 848", 1.0).expect("an unknown Latin font shows in the default face")) > 20,
+        "an unknown font shows in the default face"
+    );
     // Tests running alongside share this database and may load a fallback (a math font for
     // an equation, a font for a script) at any time: leave the math fonts out, and allow a
     // stray load or two. Before #848 every family previewed was loaded.
@@ -15,13 +18,28 @@ fn font_menu_entries_leave_installed_families_unloaded() {
     let unloaded: Vec<String> = db.families().into_iter().filter(|f| !db.is_loaded(f) && !shared(f)).take(25).collect();
     let mut loaded = Vec::new();
     for f in &unloaded {
-        let img = font_entry_image(f, 1.0);
+        let Some(img) = font_entry_image(f, 1.0) else { continue };
         assert_eq!(img.size, [244, 22]);
         if db.is_loaded(f) {
             loaded.push(f.clone());
         }
     }
     assert!(loaded.len() <= 2, "previewing loaded {loaded:?}");
+}
+
+/// A Chinese font name must never be rasterised with the Latin-only Source Sans 3: that is the
+/// box-with-a-cross users saw in the font list. Draw it in an embedded Chinese face when one is
+/// available; otherwise let the UI text fallback draw it, which has the CJK face installed.
+#[test]
+fn a_chinese_font_name_is_not_drawn_in_a_latin_face() {
+    let ink = |img: &egui::ColorImage| img.pixels.iter().filter(|p| p.r() < 128).count();
+    let img = font_entry_image("不存在的中文字体", 1.0);
+    if wordcraft_fonts::chinese_fonts().next().is_some() {
+        let img = img.expect("the embedded Chinese face draws Chinese font names");
+        assert!(ink(&img) > 20, "the Chinese name has real glyphs, not tofu");
+    } else {
+        assert!(img.is_none(), "without a CJK face, use the UI text fallback instead of Source Sans 3");
+    }
 }
 
 /// A window whose Styles gallery lists `style` first: runs the gallery for a few frames and

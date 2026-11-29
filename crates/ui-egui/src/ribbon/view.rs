@@ -128,7 +128,22 @@ pub(super) fn view(app: &mut WordApp, ui: &mut Ui) {
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, on, v.full_screen, "Full Screen"));
     });
     group(ui, "Macros", None, app, |ui, app| {
-        big(ui, app, "macros", "Macros", "tools.macros", json!({}), false);
+        // Keep the original one-button footprint: the ribbon's width budget is tight enough
+        // that an extra control here folds the Window group and hides Full Screen (V1.14).
+        let macros = big(ui, app, "macros", "Macros", "tools.macros", json!({}), true);
+        crate::rtl::menu(&macros).show(|ui| {
+            ui.set_min_width(200.0);
+            if ui.button(tl!("Macros…")).clicked() {
+                let _ = app.run("tools.macros", json!({}));
+            }
+            ui.separator();
+            if ui.button(tl!("Apply Heading Styles")).clicked() {
+                let _ = app.run("tools.applyHeadingStyles", json!({}));
+            }
+            if ui.button(tl!("Clean Manual Numbering")).clicked() {
+                let _ = app.run("tools.cleanManualNumbering", json!({}));
+            }
+        });
     });
     group(ui, "Templates", None, app, |ui, app| {
         big(ui, app, "documentTemplate", "Templates", "tools.templates", json!({}), false);

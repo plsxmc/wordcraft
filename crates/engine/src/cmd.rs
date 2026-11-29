@@ -18,6 +18,7 @@ pub mod find_pattern;
 pub mod fmt_revisions;
 pub mod font;
 pub mod format;
+pub mod heading_tools;
 pub mod index;
 pub mod ink_shape;
 pub mod insert;
@@ -26,6 +27,7 @@ pub mod lists;
 pub mod mailings;
 pub mod md_source;
 pub mod moves;
+pub mod nav;
 pub mod objects;
 pub mod options;
 pub mod outline;
@@ -92,6 +94,8 @@ pub fn registry() -> Registry {
     v.extend(references::specs());
     v.extend(fields::specs());
     v.extend(mailings::specs());
+    v.extend(nav::specs());
+    v.extend(heading_tools::specs());
     v.extend(citations::specs());
     v.extend(index::specs());
     v.extend(objects::specs());
@@ -142,13 +146,17 @@ pub fn sel_result(s: &Session) -> CmdResult {
 }
 
 /// The paragraphs the selection covers: those between its ends (not the next one when it ends at
-/// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
-/// column), just the cells' own.
+/// that one's start, #418) or, for a block selection (table cells, a column, or "Select All
+/// Instances" of a style), just the paragraphs the block actually touches.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
-    if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
-    {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+    if let Some(segs) = s.column_segments() {
+        let mut out: Vec<wordcraft_doc::Path> = Vec::new();
+        for (a, _) in segs {
+            if !out.contains(&a.path) {
+                out.push(a.path.clone());
+            }
+        }
+        return out;
     }
     let (a, b) = s.sel.ordered();
     s.doc.para_paths_in(&a, &b)

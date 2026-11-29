@@ -1,4 +1,5 @@
 use super::*;
+use egui_kittest::kittest::NodeT;
 
 #[test]
 fn highlight_button_appearance_follows_the_picked_colour() {
@@ -237,8 +238,17 @@ fn hovering_and_clicking_a_font_in_the_bars_list() {
         .min_by(|a, b| a.min.y.total_cmp(&b.min.y).then(a.min.x.total_cmp(&b.min.x)))
         .expect("the bar has a font box");
     click_at(&mut h, pos2(font_box.max.x + 8.0, font_box.center().y));
-    let family = h.state_mut().previews.families().into_iter().find(|f| f != "Aptos Display" && f != "Aptos").expect("another family is installed");
-    let at = h.get_all_by_label(&family).map(|n| n.rect().center()).find(|p| p.y > font_box.max.y).expect("the list shows the family");
+    // Pick a family that is actually in the visible viewport: the new Chinese section, when
+    // present, sits above the alphabetical list and pushes its early entries out of view.
+    let installed = h.state_mut().previews.families();
+    let at = h
+        .query_all_by_role(Role::Button)
+        .find_map(|n| {
+            let label = n.accesskit_node().label()?;
+            let r = n.rect();
+            (installed.iter().any(|f| f == &label) && label != "Aptos Display" && label != "Aptos" && r.min.y > font_box.max.y).then_some(r.center())
+        })
+        .expect("the list shows an installed family");
     h.event(egui::Event::PointerMoved(at));
     steps(&mut h);
     let previewed = h.state().canvas.command_previewed.clone();
@@ -264,8 +274,17 @@ fn a_picked_font_joins_the_recent_section_on_the_next_open() {
         .expect("the bar has a font box");
     let arrow = pos2(font_box.max.x + 8.0, font_box.center().y);
     click_at(&mut h, arrow);
-    let family = h.state_mut().previews.families().into_iter().find(|f| f != "Aptos Display" && f != "Aptos").expect("another family is installed");
-    let at = h.get_all_by_label(&family).map(|n| n.rect().center()).find(|p| p.y > font_box.max.y).expect("the list shows the family");
+    // Pick a family that is actually in the visible viewport: the new Chinese section, when
+    // present, sits above the alphabetical list and pushes its early entries out of view.
+    let installed = h.state_mut().previews.families();
+    let at = h
+        .query_all_by_role(Role::Button)
+        .find_map(|n| {
+            let label = n.accesskit_node().label()?;
+            let r = n.rect();
+            (installed.iter().any(|f| f == &label) && label != "Aptos Display" && label != "Aptos" && r.min.y > font_box.max.y).then_some(r.center())
+        })
+        .expect("the list shows an installed family");
     h.event(egui::Event::PointerMoved(at));
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });

@@ -1578,6 +1578,61 @@ fn updating_a_style_to_match_a_symbol_does_not_take_its_font() {
 }
 
 #[test]
+fn selecting_and_reapplying_all_instances_of_a_style() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    for i in [0, 2] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 5}}));
+        run(&mut s, "format.bold", json!({}));
+        assert!(bold_at(&s, i, 0), "direct bold was set on paragraph {i}");
+    }
+
+    let selected = run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    assert_eq!(selected["count"], json!(2), "{selected}");
+    assert_eq!(s.sel.ordered().0, Pos::body(0, 0));
+    assert_eq!(s.sel.ordered().1, Pos::body(0, 5));
+    assert_eq!(
+        s.column_segments(),
+        Some(&[
+            (Pos::body(0, 0), Pos::body(0, 5)),
+            (Pos::body(2, 0), Pos::body(2, 5)),
+        ][..]),
+        "only the Heading1 paragraphs are selected, not the body text between them"
+    );
+    assert_eq!(s.selected_text(), "Alpha\nGamma", "the body paragraph must not be in the selection");
+
+    let reapplied = run(&mut s, "styles.reapply", json!({"style": "Heading1"}));
+    assert_eq!(reapplied["count"], json!(2), "{reapplied}");
+    assert!(!bold_at(&s, 0, 0), "reapplying Heading1 must clear its direct bold");
+    assert!(!bold_at(&s, 2, 0), "reapplying Heading1 must clear its direct bold");
+    assert_eq!(text(&s), "Alpha\nBody\nGamma\nTail");
+}
+
+#[test]
+fn applying_a_style_after_select_all_instances_skips_the_text_between() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+
+    let style_at = |i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props.style.clone();
+    assert_eq!(style_at(0).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(2).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(1).as_deref(), Some("Normal"), "the body between heading instances must stay untouched");
+    assert_eq!(style_at(3).as_deref(), Some("Normal"));
+}
+
+#[test]
 fn replacing_a_symbol_with_text_gives_the_text_no_symbol_font() {
     let mut s = text_then_symbol();
     run(&mut s, "edit.replaceAll", json!({"text": "\u{F0FC}", "with": "OK"}));

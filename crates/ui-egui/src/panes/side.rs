@@ -98,6 +98,17 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
                     app.canvas.want_focus = true;
                 }
                 crate::rtl::context_menu(&r, |ui| {
+                    if ui.button(tl!("Select All Instances")).clicked() {
+                        let _ = app.run("styles.selectAll", json!({"style": id}));
+                        app.canvas.want_focus = true;
+                        ui.close();
+                    }
+                    if ui.button(tl!("Reapply Style")).clicked() {
+                        let _ = app.run("styles.reapply", json!({"style": id}));
+                        app.canvas.want_focus = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button(tl!("Modify…")).clicked() {
                         app.dialog = crate::dialogs::Dialog::modify_style(app, &id);
                         ui.close();

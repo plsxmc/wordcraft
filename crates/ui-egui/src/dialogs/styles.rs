@@ -1,4 +1,5 @@
 use super::chrome::close_button;
+use super::dialogs_templates::OrganizerForm;
 use super::{Dialog, Tokens, Ui, Value, WordApp, json, vec2};
 
 /// Manage Styles' body. Reads the list from `styles.manage`'s data (never re-running the command,
@@ -47,6 +48,19 @@ pub(super) fn manage_styles(app: &mut WordApp, ui: &mut Ui, alphabetical: &mut b
                     ui.data_mut(|d| d.insert_temp(shown, id.clone()));
                     *selected = id.clone();
                 }
+                let style = id.clone();
+                crate::rtl::context_menu(&r, |ui| {
+                    if ui.button(tl!("Select All Instances")).clicked() {
+                        let _ = app.run("styles.selectAll", json!({"style": style.clone()}));
+                        app.canvas.want_focus = true;
+                        ui.close();
+                    }
+                    if ui.button(tl!("Reapply Style")).clicked() {
+                        let _ = app.run("styles.reapply", json!({"style": style}));
+                        app.canvas.want_focus = true;
+                        ui.close();
+                    }
+                });
                 if r.double_clicked() {
                     *selected = id;
                     if let Some(Dialog::ModifyStyle { id, name, font, size, bold, italic, color, before, after, .. }) =
@@ -85,6 +99,13 @@ pub(super) fn manage_styles(app: &mut WordApp, ui: &mut Ui, alphabetical: &mut b
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
+        // Word's Manage Styles `Import/Export…` is the Organizer: copy styles from another
+        // document or template, then come back here.
+        if ui.button(tl!("Import/Export…")).clicked() {
+            let back = Dialog::ManageStyles { alphabetical: *alphabetical, selected: selected.clone() };
+            let form = OrganizerForm::read(app, Some(back));
+            app.dialog = Some(Dialog::Organizer { form: Box::new(form) });
+        }
         // Table styles are edited from Table Design.
         if ui.add_enabled(ty != "table", egui::Button::new(tl!("Modify…"))).clicked()
             && let Some(Dialog::ModifyStyle { id, name, font, size, bold, italic, color, before, after, .. }) = Dialog::modify_style(app, selected)
