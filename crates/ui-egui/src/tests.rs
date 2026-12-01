@@ -7539,6 +7539,44 @@ fn merge_rules_and_reports_open_dialogs() {
     assert!(b.dialog.is_none());
 }
 
+#[test]
+fn tools_commands_show_a_result_dialog_but_scripts_do_not() {
+    let mut a = app();
+    for (id, title) in [
+        ("tools.applyHeadingStyles", "Apply Heading Styles"),
+        ("tools.cleanManualNumbering", "Clean Manual Numbering"),
+        ("tools.cleanUnusedStyles", "Clean Unused Styles"),
+        ("tools.selectAllTables", "Select All Tables"),
+    ] {
+        a.dialog = None;
+        a.run(id, json!({})).unwrap();
+        if id == "tools.cleanUnusedStyles" {
+            let all_checked = match &a.dialog {
+                Some(dialogs::Dialog::CleanUnusedStyles { candidates }) => candidates.iter().all(|c| c.checked),
+                _ => panic!("cleanUnusedStyles must preview before deleting"),
+            };
+            assert!(all_checked, "every candidate starts checked");
+            a.run(id, json!({"confirmed": true, "keep": []})).unwrap();
+        }
+        if id == "tools.applyHeadingStyles" {
+            let starts_at_suggestion = match &a.dialog {
+                Some(dialogs::Dialog::HeadingStyleMap { rows }) => rows.iter().all(|r| r.target == r.suggested),
+                _ => panic!("applyHeadingStyles must preview the style map before applying"),
+            };
+            assert!(starts_at_suggestion, "every row starts at its suggested target");
+            a.run(id, json!({"confirmed": true, "map": []})).unwrap();
+        }
+        let Some(dialogs::Dialog::MacroReport { title: shown, lines }) = &a.dialog else {
+            panic!("{id} did not open a report dialog");
+        };
+        assert_eq!(shown, title);
+        assert!(!lines.is_empty(), "{id} report has no summary lines");
+    }
+    let mut b = app();
+    b.execute("tools.selectAllTables", json!({})).unwrap();
+    assert!(b.dialog.is_none(), "scripts and agents must not get a dialog");
+}
+
 /// Desktop: Use an Existing List… picks a file and loads it as recipients, not as a document.
 #[test]
 fn an_existing_list_picked_on_the_desktop_loads_recipients() {

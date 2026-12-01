@@ -1,17 +1,32 @@
 use super::chrome::close_button;
 use super::dialogs_templates::OrganizerForm;
-use super::{Dialog, Tokens, Ui, Value, WordApp, json, vec2};
+use super::{Dialog, StyleFilter, Tokens, Ui, Value, WordApp, json, vec2};
 
 /// Manage Styles' body. Reads the list from `styles.manage`'s data (never re-running the command,
 /// which would ask to open this dialog again) and acts through commands.
-pub(super) fn manage_styles(app: &mut WordApp, ui: &mut Ui, alphabetical: &mut bool, selected: &mut String) -> bool {
-    let list = wordcraft_engine::cmd::para::manage_list(&app.session, *alphabetical);
-    let list = list.as_array().cloned().unwrap_or_default();
+pub(super) fn manage_styles(
+    app: &mut WordApp,
+    ui: &mut Ui,
+    alphabetical: &mut bool,
+    filter: &mut StyleFilter,
+    selected: &mut String,
+) -> bool {
+    let all = wordcraft_engine::cmd::para::manage_list(&app.session, *alphabetical);
+    let all = all.as_array().cloned().unwrap_or_default();
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let list: Vec<Value> = all.iter().filter(|st| filter.keep(st)).cloned().collect();
     if !list.iter().any(|x| str_of(x, "id") == *selected) {
         *selected = list.first().map(|x| str_of(x, "id")).unwrap_or_default();
     }
     ui.horizontal(|ui| {
+        ui.label(tl!("Show:"));
+        craft_ui::ComboBox::from_id_salt("manage_styles_filter")
+            .selected_text(tl!(filter.label()))
+            .show_ui(ui, |ui| {
+                for option in [StyleFilter::InUse, StyleFilter::All, StyleFilter::Custom] {
+                    ui.selectable_value(filter, option, tl!(option.label()));
+                }
+            });
         ui.label(tl!("Sort order:"));
         craft_ui::ComboBox::from_id_salt("manage_styles_sort")
             .selected_text(if *alphabetical { tl!("Alphabetical") } else { tl!("As Recommended") })
@@ -20,6 +35,9 @@ pub(super) fn manage_styles(app: &mut WordApp, ui: &mut Ui, alphabetical: &mut b
                 ui.selectable_value(alphabetical, true, tl!("Alphabetical"));
             });
     });
+    if list.is_empty() {
+        ui.label(tl!("No styles match this filter."));
+    }
     let t = Tokens::get(ui.ctx());
     let shown = egui::Id::unique("manage_styles_shown");
     egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).inner_margin(4).show(ui, |ui| {
@@ -102,7 +120,7 @@ pub(super) fn manage_styles(app: &mut WordApp, ui: &mut Ui, alphabetical: &mut b
         // Word's Manage Styles `Import/Export…` is the Organizer: copy styles from another
         // document or template, then come back here.
         if ui.button(tl!("Import/Export…")).clicked() {
-            let back = Dialog::ManageStyles { alphabetical: *alphabetical, selected: selected.clone() };
+            let back = Dialog::ManageStyles { alphabetical: *alphabetical, filter: *filter, selected: selected.clone() };
             let form = OrganizerForm::read(app, Some(back));
             app.dialog = Some(Dialog::Organizer { form: Box::new(form) });
         }

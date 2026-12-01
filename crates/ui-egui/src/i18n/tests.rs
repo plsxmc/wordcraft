@@ -543,6 +543,34 @@ fn heading_tool_entries_are_translated() {
     assert_eq!(tr(zh, "Macros…"), "宏…");
     assert_eq!(tr(zh, "Apply Heading Styles"), "套用标题样式");
     assert_eq!(tr(zh, "Clean Manual Numbering"), "清理手动编号");
+    assert_eq!(tr(zh, "Clean Unused Styles"), "清理垃圾样式");
+    assert_eq!(tr(zh, "Select All Tables"), "选中所有表格");
+}
+
+#[test]
+fn macro_result_report_entries_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Macro result"), "宏执行结果");
+    assert_eq!(tr(zh, "No unused styles found."), "未发现未使用的样式。");
+    assert_eq!(tr(zh, "Deleted {count} unused styles."), "已删除 {count} 个未使用样式。");
+    assert_eq!(tr(zh, "No tables found in this document."), "本文档中没有表格。");
+    assert_eq!(tr(zh, "Selected {count} tables."), "已选中 {count} 个表格。");
+    assert_eq!(tr(zh, "All table cells are selected."), "已选中所有表格单元格。");
+    assert_eq!(tr(zh, "Uncheck styles you want to keep; checked styles will be deleted."), "取消勾选表示保留；勾选的样式将被删除。");
+    assert_eq!(tr(zh, "{count} styles will be deleted."), "将删除 {count} 个样式。");
+    assert_eq!(tr(zh, "Clean"), "清理");
+    assert_eq!(tr(zh, "Keep as is"), "保持原样");
+    assert_eq!(tr(zh, "Body text"), "正文");
+    assert_eq!(tr(zh, "Apply"), "套用");
+    assert_eq!(tr(zh, "No paragraph styles found in this document."), "本文档中没有段落样式。");
+    assert_eq!(tr(zh, "{count} styles changed from the suggestion."), "有 {count} 个样式与建议不同。");
+    assert_eq!(tr(zh, "Show:"), "显示：");
+    assert_eq!(tr(zh, "Styles in use"), "使用中的样式");
+    assert_eq!(tr(zh, "All styles"), "全部样式");
+    assert_eq!(tr(zh, "Custom styles"), "自定义样式");
+    assert_eq!(tr(zh, "No styles match this filter."), "没有符合该筛选条件的样式。");
+    assert_eq!(tr(zh, "Used in {count} places"), "使用此样式：{count} 处");
 }
 
 #[test]

@@ -336,6 +336,10 @@ pub struct UiState {
     /// The floating Styles pane's `[x, y, width, height]`, also kept while it is docked.
     #[serde(deserialize_with = "lenient_float_rect")]
     pub styles_pane_float: Option<[f32; 4]>,
+    /// The right-hand Styles pane's "Show:" filter. Defaults to styles in use, matching Manage
+    /// Styles, so unused linked character twins stay out of the pane.
+    #[serde(default)]
+    pub styles_pane_filter: dialogs::StyleFilter,
     /// The docked Styles pane's width this run; like the other panes' widths, not kept between runs.
     #[serde(skip)]
     pub styles_pane_width: Option<f32>,
@@ -510,6 +514,7 @@ impl Default for UiState {
             nav_pane: false,
             styles_pane_dock: wordcraft_engine::StylesPaneDock::Right,
             styles_pane_float: None,
+            styles_pane_filter: dialogs::StyleFilter::InUse,
             styles_pane_width: None,
             pane_places: Default::default(),
             pane_order: Vec::new(),

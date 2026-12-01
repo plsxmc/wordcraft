@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use egui::{Sense, Ui, vec2};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use wordcraft_engine::Password;
@@ -58,6 +58,59 @@ pub(crate) use page_setup::paper_entry;
 #[cfg(test)]
 use paragraph::apply_paragraph;
 use paragraph::{para_fields, paragraph_dialog};
+
+/// One deletable style in the Clean Unused Styles preview. `checked` means "delete it".
+#[derive(Clone, Debug, Serialize)]
+pub struct StyleChoice {
+    pub id: String,
+    pub name: String,
+    pub checked: bool,
+}
+
+/// The "show which styles" filter, shared by Manage Styles and the right-hand Styles pane.
+/// Defaults to used styles so unused linked character twins (e.g. "标题 6 字符") don't clutter
+/// either list. Saved in `UiState` so the pane keeps the person's choice between runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StyleFilter {
+    #[default]
+    InUse,
+    All,
+    Custom,
+}
+
+impl StyleFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleFilter::InUse => "Styles in use",
+            StyleFilter::All => "All styles",
+            StyleFilter::Custom => "Custom styles",
+        }
+    }
+
+    pub fn keep(self, st: &Value) -> bool {
+        let used = st.get("inUse").and_then(Value::as_bool).unwrap_or(false);
+        let custom = st.get("custom").and_then(Value::as_bool).unwrap_or(false);
+        match self {
+            StyleFilter::InUse => used,
+            StyleFilter::All => true,
+            StyleFilter::Custom => custom,
+        }
+    }
+}
+
+/// One paragraph style in the Apply Heading Styles preview. `target` is the value the person
+/// picked in the combo: `keep`, `body`, or `h1`..`h9`.
+#[derive(Clone, Debug, Serialize)]
+pub struct StyleMapRow {
+    pub id: String,
+    pub name: String,
+    pub count: usize,
+    /// The suggested target, kept so the dialog can offer "reset to suggestion".
+    pub suggested: String,
+    pub reason: String,
+    pub sample: String,
+    pub target: String,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "dialog", rename_all = "camelCase")]
@@ -269,6 +322,7 @@ pub enum Dialog {
     /// show or hide them.
     ManageStyles {
         alphabetical: bool,
+        filter: StyleFilter,
         selected: String,
     },
     /// Table Design › New / Modify Table Style: one table style part at a time (#714).
@@ -416,6 +470,22 @@ pub enum Dialog {
     CheckErrors {
         unknown: Vec<String>,
         records: u64,
+    },
+    /// Result of a View › Macros command: already translated summary lines from the command's
+    /// structured result. Scripts and agents call `execute()` and never see this dialog.
+    MacroReport {
+        title: String,
+        lines: Vec<String>,
+    },
+    /// Clean Unused Styles preview: candidates the person may untick to keep. The command runs
+    /// only when they press Clean; Cancel leaves the document untouched.
+    CleanUnusedStyles {
+        candidates: Vec<StyleChoice>,
+    },
+    /// Apply Heading Styles preview: every in-use paragraph style with an editable target. The
+    /// command runs only on Apply; Cancel leaves the document untouched.
+    HeadingStyleMap {
+        rows: Vec<StyleMapRow>,
     },
     /// Table Layout › Properties: the table, the caret's row, column and cell. Only what changed
     /// from `basis` (the values when it opened) is applied, as one `table.properties` step.
@@ -571,6 +641,9 @@ impl Dialog {
             Dialog::MergeRule { .. } => "ruleIf",
             Dialog::MatchFields { .. } => "matchFields",
             Dialog::CheckErrors { .. } => "checkErrors",
+            Dialog::MacroReport { .. } => "macroReport",
+            Dialog::CleanUnusedStyles { .. } => "cleanUnusedStyles",
+            Dialog::HeadingStyleMap { .. } => "applyHeadingStyles",
             Dialog::TableProperties { .. } => "tableProperties",
             Dialog::CellMargins { .. } => "tableCellMargins",
             Dialog::Password { .. } => "password",
@@ -590,17 +663,84 @@ impl Dialog {
         }
     }
 
-    /// The dialog that shows a report command's result: Match Fields, Check for Errors.
+    /// The dialog that shows a report command's result: Match Fields, Check for Errors, and the
+    /// View › Macros commands. This is called from `WordApp::run`, not `execute`, so scripts and
+    /// agents still get only the structured result.
     pub fn report(id: &str, v: &Value) -> Option<Dialog> {
         let strings = |k: &str| -> Vec<String> {
             v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
         };
+        let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
         match id {
             "mailings.matchFields" => {
                 Some(Dialog::MatchFields { fields: strings("fields"), address: v.get("address").cloned().unwrap_or(Value::Null) })
             }
             "mailings.checkErrors" => {
-                Some(Dialog::CheckErrors { unknown: strings("unknownFields"), records: v.get("records").and_then(Value::as_u64).unwrap_or(0) })
+                Some(Dialog::CheckErrors { unknown: strings("unknownFields"), records: count("records") })
+            }
+            "tools.applyHeadingStyles" => Some(Dialog::MacroReport {
+                title: tl!("Apply Heading Styles").to_string(),
+                lines: vec![
+                    crate::i18n::fmt(
+                        tl!("New headings: {new}; corrected levels: {levels}; set to body: {body}."),
+                        &[
+                            ("new", &count("newHeadings").to_string()),
+                            ("levels", &count("releveled").to_string()),
+                            ("body", &count("setBody").to_string()),
+                        ],
+                    ),
+                    crate::i18n::fmt(
+                        tl!("Unchanged: {unchanged}; skipped: {skipped}."),
+                        &[("unchanged", &count("unchanged").to_string()), ("skipped", &count("skipped").to_string())],
+                    ),
+                ],
+            }),
+            "tools.cleanManualNumbering" => Some(Dialog::MacroReport {
+                title: tl!("Clean Manual Numbering").to_string(),
+                lines: vec![
+                    crate::i18n::fmt(
+                        tl!("Cleaned manual numbers in {cleaned} of {checked} paragraphs."),
+                        &[("cleaned", &count("cleaned").to_string()), ("checked", &count("checked").to_string())],
+                    ),
+                    crate::i18n::fmt(tl!("Skipped {skipped} paragraphs."), &[("skipped", &count("skipped").to_string())]),
+                ],
+            }),
+            "tools.cleanUnusedStyles" => {
+                let deleted = count("deleted");
+                let mut lines = vec![
+                    if deleted == 0 {
+                        tl!("No unused styles found.").to_string()
+                    } else {
+                        crate::i18n::fmt(tl!("Deleted {count} unused styles."), &[("count", &deleted.to_string())])
+                    },
+                    crate::i18n::fmt(
+                        tl!("Kept {count} styles ({protected} protected)."),
+                        &[("count", &count("kept").to_string()), ("protected", &count("protected").to_string())],
+                    ),
+                ];
+                let names = strings("deletedStyles");
+                if !names.is_empty() {
+                    lines.push(crate::i18n::fmt(tl!("Deleted styles: {names}"), &[("names", &names.join("、"))]));
+                }
+                let failed = count("failed");
+                if failed > 0 {
+                    lines.push(crate::i18n::fmt(tl!("Could not delete {count} styles."), &[("count", &failed.to_string())]));
+                }
+                Some(Dialog::MacroReport { title: tl!("Clean Unused Styles").to_string(), lines })
+            }
+            "tools.selectAllTables" => {
+                let tables = count("count");
+                let mut lines = vec![
+                    if tables == 0 {
+                        tl!("No tables found in this document.").to_string()
+                    } else {
+                        crate::i18n::fmt(tl!("Selected {count} tables."), &[("count", &tables.to_string())])
+                    },
+                ];
+                if tables > 0 {
+                    lines.push(tl!("All table cells are selected.").to_string());
+                }
+                Some(Dialog::MacroReport { title: tl!("Select All Tables").to_string(), lines })
             }
             _ => None,
         }
@@ -784,7 +924,7 @@ impl Dialog {
                 }
             }
             "newStyle" => Dialog::NewStyle { name: "Style1".into(), based_on: "Normal".into(), back: false },
-            "manageStyles" => Dialog::ManageStyles { alphabetical: false, selected: s("style") },
+            "manageStyles" => Dialog::ManageStyles { alphabetical: false, filter: StyleFilter::InUse, selected: s("style") },
             "newTableStyle" | "modifyTableStyle" => crate::dialogs_table_style::open(app, name)?,
             "commands" => Dialog::Commands { query: String::new(), swallow: true },
             "macros" => Dialog::Macros { name: String::new() },
@@ -884,6 +1024,49 @@ impl Dialog {
                     return None;
                 }
             },
+            "cleanUnusedStyles" => {
+                let v = app.session.run("tools.previewUnusedStyles", &json!({})).unwrap_or_default();
+                let candidates = v
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| {
+                                Some(StyleChoice {
+                                    id: c.get("id")?.as_str()?.to_string(),
+                                    name: c.get("name")?.as_str()?.to_string(),
+                                    checked: true,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Dialog::CleanUnusedStyles { candidates }
+            }
+            "applyHeadingStyles" => {
+                let v = app.session.run("tools.previewHeadingStyleMap", &json!({})).unwrap_or_default();
+                let rows = v
+                    .get("styles")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| {
+                                let suggested = c.get("suggested")?.as_str()?.to_string();
+                                Some(StyleMapRow {
+                                    id: c.get("id")?.as_str()?.to_string(),
+                                    name: c.get("name")?.as_str()?.to_string(),
+                                    count: c.get("count")?.as_u64().unwrap_or(0) as usize,
+                                    reason: c.get("reason")?.as_str().unwrap_or("keep").to_string(),
+                                    sample: c.get("sample")?.as_str().unwrap_or("").to_string(),
+                                    target: suggested.clone(),
+                                    suggested,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Dialog::HeadingStyleMap { rows }
+            }
             _ => return None,
         })
     }

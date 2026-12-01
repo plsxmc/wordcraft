@@ -8188,6 +8188,99 @@ fn asian_typography_sets_flags_on_selected_paragraphs_and_undoes() {
 }
 
 #[test]
+fn manage_styles_marks_which_styles_are_in_use() {
+    let mut s = s();
+    // Use a custom paragraph style so it is definitely "in use".
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyUsed".into(),
+        name: "My Used".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyGhost".into(),
+        name: "My Ghost".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    s.run("document.setText", &json!({"text": "正文\n普通正文"})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+    s.run("para.style", &json!({"style": "My Used"})).unwrap();
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let list = list.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("My Used")["inUse"], true, "a referenced style is in use");
+    assert_eq!(find("My Used")["custom"], true, "a non-built-in style is custom");
+    assert_eq!(find("My Ghost")["inUse"], false, "an unreferenced style is not in use");
+    assert_eq!(find("My Ghost")["custom"], true);
+    assert_eq!(find("Normal")["inUse"], true, "the default body style is in use");
+    assert_eq!(find("Normal")["custom"], false, "built-in styles are not custom");
+}
+
+#[test]
+fn manage_styles_counts_usage_and_recommended_sort_reorders_custom_styles() {
+    let mut s = s();
+    for id in ["Alpha", "Beta", "Gamma"] {
+        Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            ..Default::default()
+        });
+    }
+    s.run("document.setText", &json!({"text": "一\n二\n三\n四"})).unwrap();
+    let apply = |s: &mut Session, block: u32, style: &str| {
+        s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+    };
+    apply(&mut s, 0, "Beta");
+    apply(&mut s, 1, "Beta");
+    apply(&mut s, 2, "Gamma");
+
+    let recommended = run(&mut s, "styles.manage", json!({}));
+    let list = recommended.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("Beta")["useCount"], json!(2), "two paragraphs use Beta");
+    assert_eq!(find("Gamma")["useCount"], json!(1));
+    assert_eq!(find("Alpha")["useCount"], json!(0), "unused custom style");
+    assert_eq!(find("Alpha")["inUse"], false, "an unused custom style is filtered out by default");
+    assert!(find("Normal")["useCount"].as_u64().unwrap() >= 1, "implicit Normal paragraphs count too");
+    let pos = |name: &str| list.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos("Beta") < pos("Gamma") && pos("Gamma") < pos("Alpha"), "recommended sorts by usage: {recommended}");
+
+    let alphabetical = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let a = alphabetical.as_array().unwrap();
+    let pos_a = |name: &str| a.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos_a("Alpha") < pos_a("Beta") && pos_a("Beta") < pos_a("Gamma"), "the two orders really differ: {alphabetical}");
+}
+
+#[test]
+fn manage_styles_folds_a_linked_character_twin_into_its_paragraph_style() {
+    let mut s = s();
+    let mut para = wordcraft_doc::Style {
+        id: "MyHead".into(),
+        name: "My Head".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    };
+    para.linked = Some("MyHeadChar".into());
+    let mut chr = wordcraft_doc::Style {
+        id: "MyHeadChar".into(),
+        name: "My Head 字符".into(),
+        kind: wordcraft_doc::StyleKind::Character,
+        ..Default::default()
+    };
+    chr.linked = Some("MyHead".into());
+    Arc::make_mut(&mut s.doc.styles).styles.extend([para, chr]);
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+    assert!(names.contains(&"My Head"), "the paragraph half stays listed");
+    assert!(!names.contains(&"My Head 字符"), "Word hides a linked char twin; the Styles pane must too");
+}
+
+#[test]
 fn manage_styles_lists_paragraph_character_linked_and_table_styles() {
     let mut s = s();
     let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));

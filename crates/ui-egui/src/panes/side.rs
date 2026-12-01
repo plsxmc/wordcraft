@@ -1,4 +1,5 @@
 use super::{Stroke, Tokens, Ui, Value, WordApp, json, regular};
+use crate::dialogs::StyleFilter;
 
 /// Items collected by Copy and Cut, newest first; clicking one pastes it at the caret.
 pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
@@ -72,22 +73,56 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     if ui.selectable_label(app.session.view.style_inspector, tl!("Style Inspector")).clicked() {
         let _ = app.run("styles.inspector", json!({}));
     }
+    // The same Show filter as Manage Styles, kept between runs. Used styles by default: an
+    // unreferenced linked character twin ("标题 7 字符") then stays out of this pane too.
+    let mut filter = app.ui.styles_pane_filter;
+    ui.horizontal(|ui| {
+        ui.label(tl!("Show:"));
+        let combo = craft_ui::ComboBox::from_id_salt("styles_pane_filter")
+            .selected_text(tl!(filter.label()))
+            .show_ui(ui, |ui| {
+                for option in [StyleFilter::InUse, StyleFilter::All, StyleFilter::Custom] {
+                    ui.selectable_value(&mut filter, option, tl!(option.label()));
+                }
+            });
+        combo.response.accessible_name(tl!("Show:"));
+    });
+    app.ui.styles_pane_filter = filter;
     // A solid scroll bar takes its own room beside the list instead of floating over the a / ¶ markers.
     // Its handle keeps the text colour: the solid default fills it like a button, white on white here.
     ui.spacing_mut().scroll = egui::style::ScrollStyle { foreground_color: true, ..egui::style::ScrollStyle::solid() };
     ui.separator();
-    let mut list: Vec<(String, String, bool, bool)> = app
-        .session
-        .doc
-        .styles
-        .styles
+    // One source of truth with Manage Styles: `manage_list` folds a linked pair into its paragraph
+    // half (so Word-invisible "标题 N 字符" no longer shows here), marks `inUse`/`custom` for the
+    // filter, and now carries `useCount` for the right-click hint.
+    let all = wordcraft_engine::cmd::para::manage_list(&app.session, false);
+    let all = all.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut list: Vec<(String, String, bool, bool, usize)> = all
         .iter()
-        .filter(|s| !s.hidden && s.kind != wordcraft_doc::StyleKind::Table)
-        .map(|s| (s.id.clone(), crate::i18n::style_name(s), s.kind == wordcraft_doc::StyleKind::Character, s.builtin))
+        .filter(|st| filter.keep(st))
+        .filter_map(|st| {
+            if st.get("type").and_then(Value::as_str) == Some("table")
+                || st.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+            {
+                return None;
+            }
+            let id = st.get("id")?.as_str()?.to_string();
+            let name = app
+                .session
+                .doc
+                .styles
+                .get(&id)
+                .map(crate::i18n::style_name)
+                .unwrap_or_else(|| st.get("name").and_then(Value::as_str).unwrap_or(&id).to_string());
+            let is_char = st.get("type").and_then(Value::as_str) == Some("character");
+            let builtin = st.get("builtIn").and_then(Value::as_bool).unwrap_or(false);
+            let count = st.get("useCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            Some((id, name, is_char, builtin, count))
+        })
         .collect();
     list.sort_by_key(|s| s.1.to_lowercase());
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for (id, name, is_char, builtin) in list {
+        for (id, name, is_char, builtin, count) in list {
             ui.horizontal(|ui| {
                 let r = ui.selectable_label(id == cur, &name);
                 ui.with_layout(crate::rtl::far_side(ui, egui::Align::Center), |ui| {
@@ -98,6 +133,12 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
                     app.canvas.want_focus = true;
                 }
                 crate::rtl::context_menu(&r, |ui| {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::fmt(tl!("Used in {count} places"), &[("count", &count.to_string())]))
+                            .small()
+                            .weak(),
+                    );
+                    ui.separator();
                     if ui.button(tl!("Select All Instances")).clicked() {
                         let _ = app.run("styles.selectAll", json!({"style": id}));
                         app.canvas.want_focus = true;

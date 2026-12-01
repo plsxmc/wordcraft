@@ -7,7 +7,7 @@ use super::mailings::{ADDRESS_PARTS, recipient_list, rule_params};
 use super::page_setup::{page_layout_commands, page_paper_group, page_valign_combo, page_valign_value, run_as_one_step};
 use super::paragraph::{ParaNumber, apply_paragraph, para_check, para_number, para_special};
 use super::styles::manage_styles;
-use super::{Dialog, MeasureExt, Tokens, Ui, Value, WordApp, json, semibold, vec2};
+use super::{Dialog, MeasureExt, StyleFilter, Tokens, Ui, Value, WordApp, json, semibold, vec2};
 
 /// Returns true to close.
 pub(super) fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
@@ -31,7 +31,7 @@ pub(super) fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         Dialog::Phonetic { .. } => phonetic_dialog(app, ui, d),
         Dialog::NewStyle { .. } => new_style_dialog(app, ui, d),
         Dialog::ModifyStyle { .. } => modify_style_dialog(app, ui, d),
-        Dialog::ManageStyles { alphabetical, selected } => manage_styles(app, ui, alphabetical, selected),
+        Dialog::ManageStyles { alphabetical, filter, selected } => manage_styles(app, ui, alphabetical, filter, selected),
         Dialog::TableStyle { .. } => table_style_dialog(app, ui, d),
         Dialog::Insert(f) => crate::dialogs_insert::body(app, ui, f),
         Dialog::Refs(f) => crate::dialogs_refs::body(app, ui, f),
@@ -65,6 +65,9 @@ pub(super) fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         Dialog::MergeRule { .. } => merge_rule_dialog(app, ui, d),
         Dialog::MatchFields { .. } => match_fields_dialog(ui, d),
         Dialog::CheckErrors { .. } => check_errors_dialog(ui, d),
+        Dialog::MacroReport { .. } => macro_report_dialog(ui, d),
+        Dialog::CleanUnusedStyles { .. } => clean_unused_styles_dialog(app, ui, d),
+        Dialog::HeadingStyleMap { .. } => heading_style_map_dialog(app, ui, d),
     }
 }
 
@@ -995,7 +998,7 @@ fn new_style_dialog(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         created = app.run("styles.create", json!({"name": name, "basedOn": based_on})).ok().and_then(|v| v.get("id")?.as_str().map(str::to_string));
     }
     if (ok || cancel) && *back {
-        app.dialog = Some(Dialog::ManageStyles { alphabetical: false, selected: created.unwrap_or_default() });
+        app.dialog = Some(Dialog::ManageStyles { alphabetical: false, filter: StyleFilter::InUse, selected: created.unwrap_or_default() });
     }
     ok || cancel
 }
@@ -1070,7 +1073,7 @@ fn modify_style_dialog(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         let _ = app.run("styles.modify", json!({"style": id, "name": name, "chr": chr, "para": {"spaceBefore": *before, "spaceAfter": *after}}));
     }
     if (ok || cancel) && *back {
-        app.dialog = Some(Dialog::ManageStyles { alphabetical: false, selected: id.clone() });
+        app.dialog = Some(Dialog::ManageStyles { alphabetical: false, filter: StyleFilter::InUse, selected: id.clone() });
     }
     if (ok || cancel)
         && let Some(r) = resume.take()
@@ -1623,6 +1626,130 @@ fn match_fields_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
     }
     let (ok, cancel) = buttons(ui, tl!("Close"));
     ok || cancel
+}
+
+/// View › Macros result: the command has already done its work; this only makes the structured
+/// summary visible instead of leaving the six-second status line as the sole feedback.
+fn macro_report_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
+    let Dialog::MacroReport { title, lines } = d else {
+        return false;
+    };
+    ui.label(egui::RichText::new(title.clone()).strong());
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        for line in lines {
+            ui.label(line.clone());
+        }
+    });
+    ui.add_space(4.0);
+    let (ok, cancel) = buttons(ui, tl!("Close"));
+    ok || cancel
+}
+
+/// Previews the deletable custom styles. Unchecked ones are sent back as `keep` ids so the engine
+/// skips them; Cancel closes without running the command at all.
+fn clean_unused_styles_dialog(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
+    let Dialog::CleanUnusedStyles { candidates } = d else {
+        return false;
+    };
+    if candidates.is_empty() {
+        ui.label(tl!("No unused styles found."));
+        let (ok, cancel) = buttons(ui, tl!("Close"));
+        return ok || cancel;
+    }
+    ui.label(tl!("Uncheck styles you want to keep; checked styles will be deleted."));
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+        for c in candidates.iter_mut() {
+            ui.checkbox(&mut c.checked, &c.name);
+        }
+    });
+    let will_delete = candidates.iter().filter(|c| c.checked).count();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(crate::i18n::fmt(tl!("{count} styles will be deleted."), &[("count", &will_delete.to_string())])).weak(),
+    );
+    let (ok, cancel) = buttons(ui, tl!("Clean"));
+    if ok {
+        let keep: Vec<Value> = candidates.iter().filter(|c| !c.checked).map(|c| json!(c.id)).collect();
+        let _ = app.run("tools.cleanUnusedStyles", json!({"confirmed": true, "keep": keep}));
+        return true;
+    }
+    cancel
+}
+
+/// Heading targets shown in the style map combo, in display order. Values match the engine's
+/// `parse_target`: `keep`, `body`, `h1`..`h9`.
+const HEADING_TARGETS: [(&str, &str); 11] = [
+    ("keep", "Keep as is"),
+    ("body", "Body text"),
+    ("h1", "Heading 1"),
+    ("h2", "Heading 2"),
+    ("h3", "Heading 3"),
+    ("h4", "Heading 4"),
+    ("h5", "Heading 5"),
+    ("h6", "Heading 6"),
+    ("h7", "Heading 7"),
+    ("h8", "Heading 8"),
+    ("h9", "Heading 9"),
+];
+
+fn target_label(value: &str) -> String {
+    if value == "keep" || value == "body" {
+        tl!(value).to_string()
+    } else {
+        tl!(HEADING_TARGETS.iter().find(|(v, _)| *v == value).map_or("Keep as is", |(_, l)| *l)).to_string()
+    }
+}
+
+/// Preview every in-use paragraph style and let the person choose what each becomes. Nothing is
+/// written until Apply; Cancel closes without running the command.
+fn heading_style_map_dialog(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
+    let Dialog::HeadingStyleMap { rows } = d else {
+        return false;
+    };
+    if rows.is_empty() {
+        ui.label(tl!("No paragraph styles found in this document."));
+        let (ok, cancel) = buttons(ui, tl!("Close"));
+        return ok || cancel;
+    }
+    ui.label(tl!("Choose what each paragraph style becomes. Cover and title styles stay as they are unless you change them."));
+    ui.add_space(4.0);
+    let suggested_heading = |value: &str| value != "keep" && value != "body";
+    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        egui::Grid::new("heading_style_map").num_columns(3).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+            for row in rows.iter_mut() {
+                let sample = if row.sample.is_empty() { row.name.clone() } else { row.sample.clone() };
+                ui.label(format!("{} ({})", row.name, row.count));
+                ui.label(egui::RichText::new(sample).weak());
+                let current = row.target.clone();
+                egui::ComboBox::from_id_salt(format!("style-map-{}", row.id))
+                    .selected_text(target_label(&current))
+                    .show_ui(ui, |ui| {
+                        for (value, label) in HEADING_TARGETS {
+                            ui.selectable_value(&mut row.target, value.to_string(), tl!(label).to_string());
+                        }
+                    });
+                ui.end_row();
+                let _ = suggested_heading(&row.suggested);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let changed = rows.iter().filter(|r| r.target != r.suggested).count();
+    if changed > 0 {
+        ui.label(egui::RichText::new(crate::i18n::fmt(tl!("{count} styles changed from the suggestion."), &[("count", &changed.to_string())])).weak());
+    }
+    let (ok, cancel) = buttons(ui, tl!("Apply"));
+    if ok {
+        let map: Vec<Value> = rows
+            .iter()
+            .map(|r| json!({"styleId": r.id, "target": r.target}))
+            .collect();
+        let _ = app.run("tools.applyHeadingStyles", json!({"confirmed": true, "map": map}));
+        return true;
+    }
+    cancel
 }
 
 /// Commands Search leaves out: they need a parameter it can't give (which Language pack), and

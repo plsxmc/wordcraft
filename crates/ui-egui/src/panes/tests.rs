@@ -494,6 +494,8 @@ fn built_in_styles_grey_out_delete_in_the_styles_pane() {
     fn delete_is_disabled(style: &str) -> bool {
         let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
         app.run("styles.create", serde_json::json!({"name": "Callout"})).unwrap();
+        // The pane now defaults to styles in use; Callout isn't applied yet, so show all styles.
+        app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
         // The pane writes in the "semibold" family, which the app installs with the rest of the
         // interface fonts (`chrome::title_bar`). Fonts take effect the frame after they are set,
         // so the first frame only installs them and the pane is drawn from the second on.
@@ -516,6 +518,40 @@ fn built_in_styles_grey_out_delete_in_the_styles_pane() {
     }
     assert!(delete_is_disabled("Normal"), "the built-in style's Delete is greyed out");
     assert!(!delete_is_disabled("Callout"), "the custom style's Delete stays enabled");
+}
+
+/// The right-hand Styles pane uses the same Show filter as Manage Styles: unused styles stay out
+/// by default, and "All styles" brings them back.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn styles_pane_show_filter_hides_unused_styles_by_default() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    app.run("styles.create", serde_json::json!({"name": "Ghost"})).unwrap();
+    // `styles.create` applies the new style to the caret's paragraph; undo that so it is unused.
+    app.run("para.style", serde_json::json!({"style": "Normal"})).unwrap();
+    let listed = wordcraft_engine::cmd::para::manage_list(&app.session, false);
+    let ghost = listed.as_array().unwrap().iter().find(|x| x["name"] == "Ghost").expect("Ghost listed");
+    assert_eq!(ghost["inUse"], false, "Ghost must be unused for this test: {ghost}");
+    assert_eq!(app.ui.styles_pane_filter, crate::dialogs::StyleFilter::InUse);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(240.0, 600.0)).build_ui_state(
+        move |ui, app: &mut crate::WordApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx());
+                fonts = true;
+                return;
+            }
+            super::styles(app, ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    assert_eq!(h.query_all_by_label("Ghost").count(), 0, "an unused custom style is filtered out");
+    h.state_mut().ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
+    h.run_steps(2);
+    assert!(h.query_all_by_label("Ghost").count() > 0, "All styles shows the unused custom style");
 }
 
 /// #3382: a long comment's card in the Comments pane stops at ten lines of text, so its buttons
@@ -549,7 +585,9 @@ fn a_long_comment_card_keeps_its_buttons_and_the_next_card_in_view() {
 fn the_styles_pane_scroll_bar_leaves_the_style_markers_clear() {
     use egui_kittest::kittest::Queryable;
     for appearance in [crate::theme::Appearance::Light, crate::theme::Appearance::Dark] {
-        let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        // The scroll bar needs a long list; the pane's default "in use" view shows only a few.
+        app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
         let size = egui::vec2(240.0, 400.0);
         let right = std::rc::Rc::new(std::cell::Cell::new(0.0));
         let edge = right.clone();

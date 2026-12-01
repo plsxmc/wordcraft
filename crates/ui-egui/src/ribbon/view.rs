@@ -143,6 +143,13 @@ pub(super) fn view(app: &mut WordApp, ui: &mut Ui) {
             if ui.button(tl!("Clean Manual Numbering")).clicked() {
                 let _ = app.run("tools.cleanManualNumbering", json!({}));
             }
+            ui.separator();
+            if ui.button(tl!("Clean Unused Styles")).clicked() {
+                let _ = app.run("tools.cleanUnusedStyles", json!({}));
+            }
+            if ui.button(tl!("Select All Tables")).clicked() {
+                let _ = app.run("tools.selectAllTables", json!({}));
+            }
         });
     });
     group(ui, "Templates", None, app, |ui, app| {

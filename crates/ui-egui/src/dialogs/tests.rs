@@ -3,6 +3,24 @@ use wordcraft_doc::Pos;
 use wordcraft_doc::props::Align;
 use wordcraft_engine::Session;
 
+/// Manage Styles' default "Styles in use" view hides unreferenced styles such as the linked
+/// character twin "标题 6 字符"; All and Custom still offer them.
+#[test]
+fn style_filter_hides_unused_styles_by_default() {
+    let used = json!({"id": "Heading6", "name": "标题 6", "inUse": true, "custom": false});
+    let unused = json!({"id": "Heading6Char", "name": "标题 6 字符", "inUse": false, "custom": false});
+    let custom = json!({"id": "MyStyle", "name": "My Style", "inUse": false, "custom": true});
+    assert!(StyleFilter::InUse.keep(&used));
+    assert!(!StyleFilter::InUse.keep(&unused), "unused character twin hidden by default");
+    assert!(!StyleFilter::InUse.keep(&custom));
+    assert!(StyleFilter::All.keep(&used));
+    assert!(StyleFilter::All.keep(&unused));
+    assert!(StyleFilter::All.keep(&custom));
+    assert!(!StyleFilter::Custom.keep(&used));
+    assert!(StyleFilter::Custom.keep(&custom));
+    assert_eq!(StyleFilter::InUse.label(), "Styles in use");
+}
+
 /// Paste Special lists and pastes the same formats the engine chose: the clipboard ownership
 /// result must survive into the dialog's payload, or another program's copy could be replaced
 /// by WordCraft's own fragment.
@@ -1097,7 +1115,7 @@ fn manage_styles_import_export_opens_organizer_and_returns() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     let mut app = app_with("Example");
-    app.dialog = Some(Dialog::ManageStyles { alphabetical: true, selected: "Normal".into() });
+    app.dialog = Some(Dialog::ManageStyles { alphabetical: true, filter: super::StyleFilter::InUse, selected: "Normal".into() });
     let mut fonts = false;
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).with_accessibility_check(false).build_ui_state(
         move |ui, app: &mut WordApp| {

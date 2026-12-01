@@ -1018,7 +1018,8 @@ impl WordApp {
 /// data, Insert Merge Field without a field, Find Recipient without text, the If and Skip
 /// Record If rules (or Rules with no rule at all) without a field, Finish & Merge and Print
 /// Documents without records, Table Properties without settings, Symbol and Field without a
-/// character or code, and Enclose Characters without a shape.
+/// character or code, Enclose Characters without a shape, and Clean Unused Styles before the
+/// person has confirmed which candidates to keep.
 fn input_dialog(id: &str, params: &Value) -> Option<&'static str> {
     input_dialog_mailings(id, params)
         .or_else(|| input_dialog_insert(id, params))
@@ -1115,6 +1116,11 @@ fn input_dialog_other(id: &str, params: &Value) -> Option<&'static str> {
         "tools.templates" => Some("templates"),
         // Macros without a name to run, define or delete shows its dialog (#4327); scripts get the list.
         "tools.macros" if !["run", "define", "delete"].into_iter().any(|key| has_value(params, key)) => Some("macros"),
+        // Let the person untick styles before deleting them; scripts omit this dialog by passing
+        // `confirmed` (or by calling `execute()` directly).
+        "tools.cleanUnusedStyles" if !has_value(params, "confirmed") => Some("cleanUnusedStyles"),
+        // Preview the style→heading map before applying; scripts pass `confirmed`/`map` and skip it.
+        "tools.applyHeadingStyles" if !has_value(params, "confirmed") && !has_value(params, "map") => Some("applyHeadingStyles"),
         "styles.organizer" if !has_value(params, "path") => Some("organizer"),
         "developer.properties" if no_settings(params) => Some("controlProperties"),
         _ => None,

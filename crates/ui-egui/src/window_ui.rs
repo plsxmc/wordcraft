@@ -322,6 +322,7 @@ impl WordApp {
             // Where each task pane sits, and their order.
             styles_pane_dock: _,
             styles_pane_float: _,
+            styles_pane_filter: _,
             styles_pane_width: _,
             pane_places: _,
             pane_order: _,
