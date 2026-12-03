@@ -17,6 +17,7 @@ mod find_apostrophes;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
+mod home_borders_cells;
 mod ime_noop;
 mod page_number_formats_in_lists;
 mod para_tools;
@@ -1933,6 +1934,61 @@ fn updating_a_style_to_match_a_symbol_does_not_take_its_font() {
     run(&mut s, "styles.updateToMatch", json!({}));
     assert_eq!(s.doc.styles.get("Normal").unwrap().chr.sym_font, None);
     assert_eq!(drawn_text(&mut s), "ab\u{2713}");
+}
+
+#[test]
+fn selecting_and_reapplying_all_instances_of_a_style() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    for i in [0, 2] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 5}}));
+        run(&mut s, "format.bold", json!({}));
+        assert!(bold_at(&s, i, 0), "direct bold was set on paragraph {i}");
+    }
+
+    let selected = run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    assert_eq!(selected["count"], json!(2), "{selected}");
+    assert_eq!(s.sel.ordered().0, Pos::body(0, 0));
+    assert_eq!(s.sel.ordered().1, Pos::body(0, 5));
+    assert_eq!(
+        s.column_segments(),
+        Some(&[
+            (Pos::body(0, 0), Pos::body(0, 5)),
+            (Pos::body(2, 0), Pos::body(2, 5)),
+        ][..]),
+        "only the Heading1 paragraphs are selected, not the body text between them"
+    );
+    assert_eq!(s.selected_text(), "Alpha\nGamma", "the body paragraph must not be in the selection");
+
+    let reapplied = run(&mut s, "styles.reapply", json!({"style": "Heading1"}));
+    assert_eq!(reapplied["count"], json!(2), "{reapplied}");
+    assert!(!bold_at(&s, 0, 0), "reapplying Heading1 must clear its direct bold");
+    assert!(!bold_at(&s, 2, 0), "reapplying Heading1 must clear its direct bold");
+    assert_eq!(text(&s), "Alpha\nBody\nGamma\nTail");
+}
+
+#[test]
+fn applying_a_style_after_select_all_instances_skips_the_text_between() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+
+    let style_at = |i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props.style.clone();
+    assert_eq!(style_at(0).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(2).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(1).as_deref(), Some("Normal"), "the body between heading instances must stay untouched");
+    assert_eq!(style_at(3).as_deref(), Some("Normal"));
 }
 
 #[test]
@@ -4092,6 +4148,74 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
 }
 
+/// #3639: with the caret in section 2's header, the header and footer commands change section 2.
+/// The caret's block index counts the header's paragraphs, and block 0 of the body is in section 1.
+#[test]
+fn header_and_footer_commands_change_the_section_of_the_header_the_caret_is_in() {
+    use wordcraft_doc::{Block, Paragraph, PartKind, StoryRef};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "section 1"}));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "text.insert", json!({"text": "section 2"}));
+    assert_eq!(s.doc.sections().len(), 2);
+    let header = |s: &mut Session, text: &str| {
+        s.doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text(text, Default::default())))])
+    };
+    let (h1, h2) = (header(&mut s, "H1"), header(&mut s, "H2"));
+    let f1 = s.doc.add_part(PartKind::Footer, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text("F1", Default::default())))]);
+    s.doc.section_mut(0).headers.default = Some(h1);
+    s.doc.section_mut(0).footers.default = Some(f1);
+    s.doc.last_section.headers.default = Some(h2);
+    let first = s.doc.sections()[0].1.clone();
+    let in_h2 = |s: &mut Session| s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h2)));
+
+    in_h2(&mut s);
+    run(&mut s, "hf.position", json!({"header": 50}));
+    assert_eq!(s.doc.last_section.header, 50.0);
+    in_h2(&mut s);
+    run(&mut s, "design.pageBorders", json!({"kind": "box"}));
+    assert!(s.doc.last_section.page_borders.is_some());
+    // Section 2 has no footer of its own and shows section 1's: Edit Footer opens that one and
+    // keeps the link.
+    in_h2(&mut s);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f1);
+    assert_eq!(s.doc.last_section.footers.default, None, "section 2 stays linked");
+    in_h2(&mut s);
+    run(&mut s, "insert.footer", json!({"text": "F2"}));
+    let f2 = s.doc.last_section.footers.default.expect("section 2 has the new footer");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(f2)), "F2");
+    in_h2(&mut s);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f2, "Edit Footer opens section 2's footer");
+    in_h2(&mut s);
+    run(&mut s, "layout.linkToPrevious", json!({}));
+    assert_eq!(s.doc.last_section.headers.default, None, "section 2 is linked to section 1");
+
+    assert_eq!(*s.doc.sections()[0].1, first, "section 1 is untouched");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(h1)), "H1");
+
+    // Section 2 now shows section 1's header and has its own footer. With the caret in that
+    // header on section 2's page, the commands change section 2, not section 1 that owns it.
+    let page2 = s.layout().pages.iter().position(|pg| pg.section == 1).expect("section 2 has a page");
+    assert_eq!(s.layout().pages[page2].header_story, Some(h1));
+    let in_h1 = |s: &mut Session, page: usize| {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h1)));
+        s.page_hint = page;
+    };
+    in_h1(&mut s, page2);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f2, "Edit Footer opens the footer section 2 shows");
+    in_h1(&mut s, page2);
+    run(&mut s, "hf.position", json!({"header": 40}));
+    assert_eq!(s.doc.last_section.header, 40.0);
+    assert_eq!(*s.doc.sections()[0].1, first, "section 1 is untouched");
+    // On section 1's own page the same header is section 1's.
+    in_h1(&mut s, 0);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f1);
+    in_h1(&mut s, 0);
+    run(&mut s, "hf.position", json!({"header": 30}));
+    assert_eq!(s.doc.sections()[0].1.header, 30.0);
+    assert_eq!(s.doc.last_section.header, 40.0);
+}
+
 /// #1433: the smallest page there can be (0.1" wide, no margins, set straight through Page
 /// Setup's section) still lays out and exports text, a table and two columns.
 #[test]
@@ -5405,6 +5529,22 @@ fn replacing_a_toc_keeps_its_title_above_the_section_break() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(toc_layout(&s), before, "{}", text(&s));
+}
+
+/// Replacing Word's TOC whose title sits above a section break leaves the caret after the table,
+/// as a plain replacement does: with the caret in the title, typing went into the title.
+#[test]
+fn replacing_a_toc_above_a_section_break_leaves_the_caret_after_it() {
+    let mut s = word_toc_above_a_section_break("TOCHeading");
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 2 });
+    run(&mut s, "references.toc", json!({"levels": 1}));
+    // Past the last entry, not in the title or the entries.
+    let last_entry = s.doc.body.iter().rposition(|b| b.as_para().is_some_and(|p| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC"))));
+    assert!(last_entry.is_some_and(|e| s.sel.focus.path.last() > e), "{:?}: {}", s.sel.focus, text(&s));
+    run(&mut s, "text.insert", json!({"text": "typed"}));
+    let (paras, _) = toc_layout(&s);
+    assert_eq!(paras.first().map(|(_, _, t)| t.as_str()), Some("Contents"), "the title is untouched: {paras:?}");
+    assert!(paras.iter().any(|(st, _, t)| t == "typed" && !st.starts_with("TOC")), "{paras:?}");
 }
 
 /// #4041: removing Word's TOC whose title sits above a section break takes the title, the blank
@@ -7323,7 +7463,7 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn tiny_png() -> Vec<u8> {
+pub(crate) fn tiny_png() -> Vec<u8> {
     wordcraft_geom::picture::encode_format(
         &image::DynamicImage::from(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])).clone()),
         image::ImageFormat::Png,
@@ -9347,6 +9487,99 @@ fn asian_typography_sets_flags_on_selected_paragraphs_and_undoes() {
     // Without flags it only reports them.
     let r = run(&mut s, "para.asianTypography", json!({}));
     assert_eq!(r["asianTypography"]["kinsoku"], true);
+}
+
+#[test]
+fn manage_styles_marks_which_styles_are_in_use() {
+    let mut s = s();
+    // Use a custom paragraph style so it is definitely "in use".
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyUsed".into(),
+        name: "My Used".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyGhost".into(),
+        name: "My Ghost".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    s.run("document.setText", &json!({"text": "正文\n普通正文"})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+    s.run("para.style", &json!({"style": "My Used"})).unwrap();
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let list = list.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("My Used")["inUse"], true, "a referenced style is in use");
+    assert_eq!(find("My Used")["custom"], true, "a non-built-in style is custom");
+    assert_eq!(find("My Ghost")["inUse"], false, "an unreferenced style is not in use");
+    assert_eq!(find("My Ghost")["custom"], true);
+    assert_eq!(find("Normal")["inUse"], true, "the default body style is in use");
+    assert_eq!(find("Normal")["custom"], false, "built-in styles are not custom");
+}
+
+#[test]
+fn manage_styles_counts_usage_and_recommended_sort_reorders_custom_styles() {
+    let mut s = s();
+    for id in ["Alpha", "Beta", "Gamma"] {
+        Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            ..Default::default()
+        });
+    }
+    s.run("document.setText", &json!({"text": "一\n二\n三\n四"})).unwrap();
+    let apply = |s: &mut Session, block: u32, style: &str| {
+        s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+    };
+    apply(&mut s, 0, "Beta");
+    apply(&mut s, 1, "Beta");
+    apply(&mut s, 2, "Gamma");
+
+    let recommended = run(&mut s, "styles.manage", json!({}));
+    let list = recommended.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("Beta")["useCount"], json!(2), "two paragraphs use Beta");
+    assert_eq!(find("Gamma")["useCount"], json!(1));
+    assert_eq!(find("Alpha")["useCount"], json!(0), "unused custom style");
+    assert_eq!(find("Alpha")["inUse"], false, "an unused custom style is filtered out by default");
+    assert!(find("Normal")["useCount"].as_u64().unwrap() >= 1, "implicit Normal paragraphs count too");
+    let pos = |name: &str| list.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos("Beta") < pos("Gamma") && pos("Gamma") < pos("Alpha"), "recommended sorts by usage: {recommended}");
+
+    let alphabetical = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let a = alphabetical.as_array().unwrap();
+    let pos_a = |name: &str| a.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos_a("Alpha") < pos_a("Beta") && pos_a("Beta") < pos_a("Gamma"), "the two orders really differ: {alphabetical}");
+}
+
+#[test]
+fn manage_styles_folds_a_linked_character_twin_into_its_paragraph_style() {
+    let mut s = s();
+    let mut para = wordcraft_doc::Style {
+        id: "MyHead".into(),
+        name: "My Head".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    };
+    para.linked = Some("MyHeadChar".into());
+    let mut chr = wordcraft_doc::Style {
+        id: "MyHeadChar".into(),
+        name: "My Head 字符".into(),
+        kind: wordcraft_doc::StyleKind::Character,
+        ..Default::default()
+    };
+    chr.linked = Some("MyHead".into());
+    Arc::make_mut(&mut s.doc.styles).styles.extend([para, chr]);
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+    assert!(names.contains(&"My Head"), "the paragraph half stays listed");
+    assert!(!names.contains(&"My Head 字符"), "Word hides a linked char twin; the Styles pane must too");
 }
 
 #[test]
@@ -15446,7 +15679,7 @@ fn sectioned_revision(delete: bool) -> Session {
     run(&mut s, "caret.set", json!({"pos": {"block": 2, "off": 0}}));
     run(&mut s, "para.style", json!({"style": "Heading1"}));
     let kind = if delete { RevisionKind::Delete } else { RevisionKind::Insert };
-    s.doc.revisions.push(Revision { kind, author: "Ada".into(), date: String::new(), move_name: None });
+    s.doc.revisions.push(Revision { kind, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     s.doc.last_section.margin_left = 72.0;
     let mut sect = s.doc.last_section.clone();
     sect.margin_left = 144.0;
@@ -15650,4 +15883,64 @@ fn a_range_paste_formatting_keeps_the_targets_link_and_tracked_marks() {
     let c = at_start(&s);
     assert!(c.ins.is_some(), "Paste Formatting kept the insertion mark");
     assert_eq!(c.bold, Some(true));
+}
+
+/// #8068: A text box reachable only inside nested shape groups survives mutating Session commands
+/// (which call `prune_text_boxes`) and copy/paste adoption, while an unreachable box is pruned.
+#[test]
+fn nested_group_text_box_survives_mutating_session_commands() {
+    use wordcraft_doc::para::{GroupChild, InlineObject, ShapeKind};
+    use wordcraft_doc::{CharProps, Document, Paragraph, PartKind, Path, para_block};
+
+    let mut d = Document::from_text("body");
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let nested_tb = d.add_part(PartKind::TextBox, para_of("nested group box"));
+    let orphan_tb = d.add_part(PartKind::TextBox, para_of("orphan box"));
+
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(nested_tb),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let group = |obj: InlineObject| InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj }],
+        canvas: None,
+    };
+    d.insert_object(&Pos::body(0, 0), group(group(shape)), &CharProps::default()).unwrap();
+
+    let mut s = Session::new(d);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": " edited"}));
+
+    assert!(s.doc.parts.contains_key(&nested_tb), "nested group text box must survive prune");
+    assert!(!s.doc.parts.contains_key(&orphan_tb), "unreachable text box must still be pruned");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(nested_tb)), "nested group box");
+    let objs = &s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects;
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0].text_boxes(), vec![nested_tb]);
+
+    // Copy/paste adopts the nested-group text box into a fresh story via text_box_slots() and survives prune.
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let ids: Vec<u32> = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.iter().flat_map(InlineObject::text_boxes).collect();
+    assert_eq!(ids.len(), 2, "original and pasted nested groups each hold a text box");
+    assert_ne!(ids[0], ids[1], "pasted nested group box gets its own story id");
+    for id in ids {
+        assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
+    }
 }

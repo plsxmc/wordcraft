@@ -150,6 +150,7 @@ impl WordApp {
             command_states: _,
             command_states_cache: _,
             keytip_cache: _,
+            search_cache: _,
             fonts_frames: _,
             printing: _,
             print_feedback_seen: _,
@@ -277,6 +278,7 @@ impl WordApp {
             styles_pane_dock: _,
             styles_pane_float: _,
             styles_pane_width: _,
+            styles_pane_filter: _,
             pane_places: _,
             pane_order: _,
             // Per window.

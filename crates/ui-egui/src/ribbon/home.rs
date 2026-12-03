@@ -139,10 +139,27 @@ fn text_effects_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
 }
 
+fn format_font_size(s: f64) -> String {
+    if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") }
+}
+
+fn font_size_entries() -> &'static [Entry<String>] {
+    static ENTRIES: std::sync::OnceLock<Vec<Entry<String>>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        wordcraft_engine::cmd::format::SIZES
+            .iter()
+            .map(|s| {
+                let label = format_font_size(f64::from(*s));
+                Entry::new(label.clone(), label)
+            })
+            .collect()
+    })
+}
+
 pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     // Read directly, not as a command: every command consumes the engine's pending undo joins, and
     // the ribbon draws between an input method's deletion and the commit that replaces it.
-    let st = wordcraft_engine::cmd::format::state(&app.session);
+    let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     row.group(ribbon_group("clipboard", "Clipboard", "paste", Some("edit.clipboardPane")), |ui| {
         // The face opens the menu and runs no command, so its tooltip adds Paste's key itself, as this
@@ -185,11 +202,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
                     }
-                    let fmt = |s: f64| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") };
-                    let mut size = st.get("size").and_then(Value::as_f64).map(fmt).unwrap_or_default();
-                    let sizes: Vec<Entry<String>> =
-                        wordcraft_engine::cmd::format::SIZES.iter().map(|s| Entry::new(fmt(f64::from(*s)), fmt(f64::from(*s)))).collect();
-                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut size), &sizes)
+                    let mut size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
+                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut size), font_size_entries())
                         .tooltip(tl!("Font Size").to_string())
                         .show(ui);
                     if let Some(v) = out.edit.events.committed()
@@ -485,6 +499,28 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         });
     });
+    // The four VBA-style tools get their own Home group in addition to the unchanged View → Macros
+    // menu. Explicit tooltips keep them one line: the command's registered location is still
+    // "View › Macros", which the menu rows need, but it must not repeat inside these tooltips.
+    row.group(ribbon_group("enhancedTools", "Enhanced Tools", "macros", None), |ui| {
+        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+            for pair in [
+                [("Apply Heading Styles", "styles", "tools.applyHeadingStyles"), ("Clean Manual Numbering", "numbering", "tools.cleanManualNumbering")],
+                [("Clean Unused Styles", "eraser", "tools.cleanUnusedStyles"), ("Select All Tables", "table", "tools.selectAllTables")],
+            ] {
+                Row::new().show(ui, |ui, _| {
+                    for (label, icon, id) in pair {
+                        Button::command(CommandRef::new(id))
+                            .icon(crate::icons::spec(icon))
+                            .label(tl!(label).to_string())
+                            .tooltip(tl!(label).to_string())
+                            .arrangement(Arrangement::Stacked)
+                            .show(ui);
+                    }
+                });
+            }
+        });
+    });
     row.group(ribbon_group("voice", "Voice", "dictate", None), |ui| {
         Button::command(CommandRef::new("tools.dictate"))
             .icon(IconId::new("dictate"))
@@ -548,5 +584,47 @@ mod tests {
         case_btn.click();
         crate::test_harness::frames(&mut h, 3);
         assert!(!tooltip_visible(&h), "hint must not remain visible over an open ribbon menu");
+    }
+
+    /// The VBA-style tools now have a Home group as well as the unchanged View → Macros rows.
+    /// Their tooltips are one line: the command's registered location must not be appended.
+    #[test]
+    fn enhanced_tools_group_has_one_line_tooltips() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
+        app.ui.language = "en".into();
+        app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::cjk_stand_in(&h.ctx);
+        crate::test_harness::frames(&mut h, 4);
+
+        for label in ["Apply Heading Styles", "Clean Manual Numbering", "Clean Unused Styles", "Select All Tables"] {
+            assert_eq!(
+                h.query_all(By::new().role(Role::Button).label(label)).count(),
+                1,
+                "{label} lives in the Home Enhanced Tools group"
+            );
+        }
+        h.query_all(By::new().role(Role::Button).label("Apply Heading Styles"))
+            .next()
+            .expect("the button")
+            .hover();
+        let frames = ((craft::ui::contract::tooltip::DELAY * 60.0).ceil() as usize) + 5;
+        crate::test_harness::frames(&mut h, frames);
+        assert!(
+            h.query_all_by_label("Apply Heading Styles").count() >= 2,
+            "the hovered button shows its explicit one-line tooltip"
+        );
+        assert_eq!(
+            h.query_all_by_label_contains("View › Macros").count(),
+            0,
+            "the macro location is not appended to the tooltip"
+        );
     }
 }

@@ -46,11 +46,43 @@ use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::embed;
+use craft::window::policy::{self, TitleBarPref};
 use craft::window::restore::{self, Store};
 use craft::window::system::SystemWindows;
+use craft::window::Prefix;
 use wordcraft_engine::Session;
 // PLAN: assumed `wordcraft_ui_egui::prefs` is `pub mod prefs` (sh.A12, shell-w13); app-hub's list names the module without its visibility.
 use wordcraft_ui_egui::{Services, WordApp, prefs::Prefs};
+
+/// The root window's frame, shared by the viewport builder and the runtime's title bar. Without
+/// the same decision in both, a macOS full-size-content window is treated as native and the title
+/// bar draws Save/Undo over the traffic lights.
+fn frame_decision(backend: Backend) -> policy::Decision {
+    policy::decide_for(Prefix::new("WORDCRAFT"), backend, TitleBarPref::Integrated)
+}
+
+/// The builder flags `policy::apply` does not reset: a native frame wants the desktop's title bar
+/// back, while the app-drawn ones keep the full-size content view and hidden system title.
+fn viewport_for_frame(viewport: egui::ViewportBuilder, frame: &policy::Frame) -> egui::ViewportBuilder {
+    if matches!(frame, policy::Frame::Native) {
+        viewport.with_fullsize_content_view(false).with_titlebar_shown(true).with_title_shown(true)
+    } else {
+        viewport
+    }
+}
+
+/// A validation bundle opts out of the startup GitHub check: its compiled version is the new
+/// upstream main (0.18.1), older than the published V1.19 (0.19.1), so the check would offer to
+/// replace a build that contains these custom tools. The bundle sets this in `LSEnvironment`.
+const NO_STARTUP_UPDATE_CHECK: &str = "WORDCRAFT_NO_STARTUP_UPDATE_CHECK";
+
+fn startup_update_check_from(get: impl Fn(&str) -> Option<String>) -> bool {
+    get(NO_STARTUP_UPDATE_CHECK).is_none()
+}
+
+fn startup_update_check_enabled() -> bool {
+    startup_update_check_from(|key| std::env::var(key).ok())
+}
 
 /// The app, the file dialogs it asked for, what the OS asked of it, the settings it flushes at
 /// exit, the print spool it waits for at exit and the control server it stops at exit.
@@ -415,34 +447,40 @@ fn report_launch_profile_error(error: &str) {
 
 /// Select the immutable launch profile before any startup service or side effect.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
-    // The trusted Launcher protocol is decided before logging, crash handling, the update helper,
+    // The launch profile is decided before logging, crash handling, the update helper,
     // fonts, preferences or the settings folder.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: answered before root validation, process identity, IPC or any window.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv))
-    {
+    // Plain `--version` / `-V` on nightly: answered before root resolution, validation,
+    // process identity, IPC or any window.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         let line = build_flavor::version(build_flavor::COMPILED, env!("WORDCRAFT_BUILT_VERSION"));
         let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| launch_profile::prepare(launch, launch_profile::validate_root))
+    let had_separator = launch_profile::had_launcher_separator(&argv);
+    let early = craft_nightly::prepare_launch(build_flavor::COMPILED, &profile_root::spec(), argv, &craft_nightly::StartupOptions::new())
         .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
+            report_launch_profile_error(&error.to_string());
             std::process::exit(2)
         });
+    // Launcher `--launch-profile nightly-v1 --profile-root <dir> [--] --version` / `-V`:
+    // `craft_nightly::prepare_launch` skips root validation and profile installation for
+    // version queries, so answer and exit before any startup side effect.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        let line = build_flavor::version(build_flavor::COMPILED, env!("WORDCRAFT_BUILT_VERSION"));
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
+        return None;
+    }
+    if let Err(error) = initialize_nightly_process_identity() {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2);
+    }
     let identity = if early.profile.is_nightly() {
         wordcraft_ui_egui::os_window::LaunchIdentity::NightlyV1
     } else {
         wordcraft_ui_egui::os_window::LaunchIdentity::Stable
     };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| wordcraft_ui_egui::os_window::select_identity(identity)) {
+    if let Err(error) = wordcraft_ui_egui::os_window::select_identity(identity) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
@@ -454,7 +492,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
-    Some(early.args)
+    Some(launch_profile::passthrough_args(early.passthrough_args, had_separator))
 }
 
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
@@ -654,6 +692,11 @@ fn main() -> eframe::Result {
     };
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let x11 = false;
+    // The title bar reserves the traffic-light inset from the root window's decided frame. Without
+    // a decision the shell assumes a native frame and lays Save/Undo over the window buttons.
+    let frame_decision = frame_decision(if x11 { Backend::X11 } else { Backend::from_env() });
+    options.viewport = viewport_for_frame(options.viewport, &frame_decision.frame);
+    options.viewport = policy::apply(options.viewport, &frame_decision.frame);
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.
     let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let (intake, sender) = FileIntake::new(Wake::new({
@@ -722,7 +765,8 @@ fn main() -> eframe::Result {
                 .app_id(wordcraft_ui_egui::os_window::app_id())
                 .system(SystemReader::start(wake))
                 .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
-                .placement(placement);
+                .placement(placement)
+                .frame(frame_decision);
             // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
             embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
             // The system region picks the new document's paper, the units and the decimal
@@ -748,7 +792,9 @@ fn main() -> eframe::Result {
                 // The Launcher installs Nightly; Help › Check for Updates says so instead.
                 app.use_launcher_updates();
             } else {
-                app.set_startup_update_check(true);
+                if startup_update_check_enabled() {
+                    app.set_startup_update_check(true);
+                }
                 // After the preferences, so the reason it gives is in the interface language.
                 if updates_unsafe {
                     app.disable_self_update();
@@ -1199,14 +1245,22 @@ mod command_line_tests {
     use super::{documents_to_open, split_at_delimiter};
 
     /// The argv the Launcher starts a nightly with, as `prepare_launch` hands it on. The root is the one this
-    /// platform would pass: `/nightly-data/...` has no drive prefix, so on Windows `parse` rightly refuses it.
+    /// platform would pass: `/nightly-data/...` has no drive prefix, so on Windows validation rightly refuses it.
     fn launcher_argv(tail: &[&str]) -> Vec<String> {
         let mut argv: Vec<std::ffi::OsString> = ["--launch-profile", "nightly-v1", "--profile-root", super::launch_profile::launcher_root(), "--"]
             .iter()
             .map(std::ffi::OsString::from)
             .collect();
         argv.extend(tail.iter().map(std::ffi::OsString::from));
-        super::launch_profile::parse(argv).unwrap().args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        let had_separator = super::launch_profile::had_launcher_separator(&argv);
+        let launch = craft_nightly::parse_startup(
+            crate::build_flavor::BuildFlavor::NightlyV1,
+            &crate::profile_root::spec(),
+            argv,
+            &craft_nightly::StartupOptions::new(),
+        )
+        .unwrap();
+        super::launch_profile::passthrough_args(launch.passthrough_args, had_separator).iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
@@ -1259,5 +1313,38 @@ mod command_line_tests {
         assert!(!super::refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!super::refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!super::refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+
+}
+
+/// The root window's frame decision is shared by the viewport builder and the runtime's title bar,
+/// so every desktop gets the frame its shell expects.
+#[cfg(test)]
+mod frame_tests {
+    use super::{Backend, NO_STARTUP_UPDATE_CHECK, frame_decision, policy, startup_update_check_from};
+
+    /// macOS must reserve the traffic-light inset: passing no decision made the shell assume Native
+    /// and lay Save/Undo over the window buttons in a narrow window.
+    #[test]
+    fn the_root_window_decision_reserves_the_traffic_lights() {
+        let decision = frame_decision(Backend::X11);
+        #[cfg(target_os = "macos")]
+        assert!(
+            matches!(decision.frame, policy::Frame::Inset(_)),
+            "macOS must pass an Inset frame to the runtime, got {:?}",
+            decision.frame
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = decision;
+    }
+
+    /// A validation bundle can opt out of the startup check without changing the product default.
+    #[test]
+    fn a_validation_bundle_can_skip_the_startup_update_check() {
+        assert!(startup_update_check_from(|_| None), "normal builds still check for updates");
+        assert!(
+            !startup_update_check_from(|key| (key == NO_STARTUP_UPDATE_CHECK).then(|| "1".to_string())),
+            "the validation bundle's LSEnvironment turns the check off"
+        );
     }
 }

@@ -4,6 +4,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod caret;
 pub mod chart;
+pub mod cleanup_tools;
 pub mod citations;
 pub mod column;
 pub mod connectors;
@@ -18,6 +19,7 @@ pub mod find_pattern;
 pub mod fmt_revisions;
 pub mod font;
 pub mod format;
+pub mod heading_tools;
 pub mod index;
 pub mod ink_shape;
 pub mod insert;
@@ -26,6 +28,7 @@ pub mod lists;
 pub mod mailings;
 pub mod md_source;
 pub mod moves;
+pub mod nav;
 pub mod objects;
 pub mod options;
 pub mod outline;
@@ -65,10 +68,13 @@ pub fn registry() -> Registry {
     let mut v = Vec::new();
     v.extend(text::specs());
     v.extend(caret::specs());
+    v.extend(nav::specs());
     v.extend(column::specs());
     v.extend(edit::specs());
     v.extend(paste::specs());
     v.extend(format::specs());
+    v.extend(heading_tools::specs());
+    v.extend(cleanup_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());
@@ -146,10 +152,17 @@ pub fn sel_result(s: &Session) -> CmdResult {
 /// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
 /// column), just the cells' own.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
-    if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
-    {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+    // WordCraft-Nav: a style "Select All Instances" is a disjoint column of paragraphs, not a
+    // table cell range. Honour its segments whatever produced them, so formatting applies only to
+    // the matching paragraphs and not to everything between the first and last instance.
+    if let Some(segs) = s.column_segments() {
+        let mut out: Vec<wordcraft_doc::Path> = Vec::new();
+        for (a, _) in segs {
+            if !out.contains(&a.path) {
+                out.push(a.path.clone());
+            }
+        }
+        return out;
     }
     let (a, b) = s.sel.ordered();
     s.doc.para_paths_in(&a, &b)
@@ -210,12 +223,19 @@ pub fn new_revision(s: &mut Session, kind: RevisionKind) -> u32 {
         .iter()
         .enumerate()
         .rev()
-        .find(|(i, r)| r.kind == kind && r.author == s.author && r.date == date && r.move_name.is_none() && held != Some(*i as u32))
+        .find(|(i, r)| r.kind == kind && r.author == s.author && r.instant() == date && r.move_name.is_none() && held != Some(*i as u32))
     {
         return i as u32;
     }
-    s.doc.revisions.push(Revision { kind, author: s.author.clone(), date, move_name: None });
+    s.doc.revisions.push(made_revision(kind, s.author.clone(), date));
     (s.doc.revisions.len() - 1) as u32
+}
+
+/// A revision record for a change made at `utc` (ISO 8601, UTC): dated in local wall-clock time,
+/// as Word writes `w:date`, with the UTC time beside it, so a save writes it as it is (#6851).
+pub fn made_revision(kind: RevisionKind, author: String, utc: String) -> Revision {
+    let date = crate::io_ext::word_date(&utc, local_offset_secs).unwrap_or_else(|| utc.clone());
+    Revision::made_at(kind, author, date, utc)
 }
 
 /// Whether the paragraph at `path` is followed by another paragraph in the same container (so
@@ -556,6 +576,10 @@ pub fn iso_from_unix_secs(secs: u64) -> String {
 
 /// Seconds since the Unix epoch (UTC): the system clock, or the browser's on the web.
 pub fn now_unix() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -577,7 +601,21 @@ pub fn now_iso() -> String {
 /// The local time zone's offset from UTC in seconds (east positive) at `unix`, daylight saving
 /// included: the system's zone, or the browser's on the web. 0 (UTC) when it can't be found.
 pub fn local_offset_secs(unix: u64) -> i64 {
+    #[cfg(test)]
+    if let Some(zone) = TEST_ZONE.with(std::cell::Cell::get) {
+        return zone(unix);
+    }
     system_offset_secs(unix).clamp(-26 * 3600, 26 * 3600)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The clock [`now_unix`] reads on this thread in place of the system's, so a test can make
+    /// edits at the instants it needs.
+    pub static TEST_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The zone [`local_offset_secs`] gives on this thread in place of the system's. CI runs on
+    /// UTC, where local time is UTC, so a test sets a zone that isn't to tell them apart.
+    pub static TEST_ZONE: std::cell::Cell<Option<fn(u64) -> i64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
