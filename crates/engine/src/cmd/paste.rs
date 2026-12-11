@@ -8,11 +8,17 @@
 //! program's HTML or RTF; Merge Formatting keeps only its emphasis (#687).
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Block, Document, Paragraph};
+use wordcraft_doc::numbering::{AbstractNum, Num};
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::props::{NumRef, ParaProps};
+use wordcraft_doc::resolve::ResolvedChar;
+use wordcraft_doc::styles::{StyleKind, StyleSheet};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Numbering, Paragraph};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -187,7 +193,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src)),
+        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
     insert(s, frag)?;
@@ -204,8 +210,8 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-fn import_html(html: &str) -> Document {
-    let mut doc = wordcraft_formats::html::import(html_fragment(html));
+fn import_html(html: &str) -> Result<Document, String> {
+    let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -217,7 +223,7 @@ fn import_html(html: &str) -> Document {
             }
         });
     }
-    doc
+    Ok(doc)
 }
 
 /// The left and right margins (points) the payload's `<style>` sheets give `blockquote` — LibreOffice
@@ -293,8 +299,12 @@ fn has_content(d: &Document) -> bool {
 /// fragment of this document. `None` when neither is given, either is larger than
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
 pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
+    rich_document(v).map(|doc| adopt(s, doc))
+}
+
+fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").map(import_html);
+    let doc = fits("html").and_then(|html| import_html(html).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -302,7 +312,7 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
             wordcraft_formats::rtf::import(rtf.as_bytes()).ok().filter(has_content)?
         }
     };
-    Some(adopt(s, doc))
+    Some(doc)
 }
 
 /// What a Paste brings in.
@@ -313,40 +323,207 @@ pub enum Pasted {
     Text(String),
 }
 
+impl Pasted {
+    fn into_fragment(self) -> Fragment {
+        match self {
+            Self::Fragment(f) => f,
+            Self::Text(t) => Fragment::from_text(&t),
+        }
+    }
+}
+
 /// What Paste inserts: WordCraft's own copy while the system clipboard still holds it, else
 /// another program's formatted copy (HTML, RTF), else the system clipboard's text. A front end
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let pasted = clipboard_content(s, v)?;
-    // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
-    // clipboard pastes nothing, so it stays.
-    s.forget_carried();
+    let (pasted, _, _) = paste_content_with_styles(s, v)?;
     Ok(pasted)
 }
 
-fn clipboard_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
+/// [`paste_content`] with the source document's styles and list definitions at Copy time. The
+/// actual inserting commands use these to import styles the destination lacks and to remap their
+/// numbering references; callers that only ask what Paste would insert can keep using
+/// `paste_content`.
+pub(crate) fn paste_content_with_styles(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {
+    let (pasted, styles, numbering) = clipboard_content(s, v)?;
+    // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
+    // clipboard pastes nothing, so it stays.
+    s.forget_carried();
+    Ok((pasted, styles, numbering))
+}
+
+/// A WordCraft-to-WordCraft paste carries style *ids* in its fragment but not the definitions.
+/// When the destination is another document it may not know them: `insert_fragment()` then
+/// resolves them to Normal and even loses the heading structure. Import the definitions the
+/// pasted blocks actually use, together with their style chains, before insertion. Numbering
+/// definitions referenced by those styles (or directly by the fragment) are imported with fresh
+/// ids and every reference is remapped, so a source list `1` cannot silently become an unrelated
+/// destination list `1`. Existing definitions in the destination win, so pasting inside the
+/// copied document is unchanged.
+pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source_styles: &Arc<StyleSheet>, source_numbering: &Arc<Numbering>) {
+    if Arc::ptr_eq(source_styles, &s.doc.styles) && Arc::ptr_eq(source_numbering, &s.doc.numbering) {
+        return;
+    }
+    let mut used = Vec::new();
+    let mut has_numbers = false;
+    for b in &mut frag.blocks {
+        scan_para_styles(b, &mut used, &mut has_numbers);
+        collect_table_styles(b, &mut used);
+    }
+    for part in frag.parts.values_mut() {
+        for b in &mut part.blocks {
+            scan_para_styles(Arc::make_mut(b), &mut used, &mut has_numbers);
+        }
+    }
+    let missing = used.iter().any(|id| s.doc.styles.get(id).is_none() && source_styles.get(id).is_some());
+    if !missing && !has_numbers {
+        return;
+    }
+    let num_map = import_numbering(s, source_numbering);
+    if !num_map.is_empty() {
+        for b in &mut frag.blocks {
+            each_para(b, 0, &mut |p| remap_para_props(&mut p.props, &num_map));
+        }
+        for part in frag.parts.values_mut() {
+            for b in &mut part.blocks {
+                each_para(Arc::make_mut(b), 0, &mut |p| remap_para_props(&mut p.props, &num_map));
+            }
+        }
+    }
+    if missing {
+        let mut visited = HashSet::new();
+        for id in used {
+            import_style_chain(s, source_styles, &id, &num_map, &mut visited);
+        }
+    }
+}
+
+fn scan_para_styles(b: &mut wordcraft_doc::Block, used: &mut Vec<String>, has_numbers: &mut bool) {
+    each_para(b, 0, &mut |p| {
+        push_style(used, p.props.style.as_deref());
+        push_style(used, p.mark.style.as_deref());
+        for r in &p.runs {
+            push_style(used, r.props.style.as_deref());
+        }
+        *has_numbers |= para_has_number(p);
+    });
+}
+
+fn para_has_number(p: &Paragraph) -> bool {
+    let numbered = |n: Option<NumRef>| n.is_some_and(|n| n.num != 0);
+    numbered(p.props.numbering) || p.props.fmt_change.as_ref().is_some_and(|c| numbered(c.old.numbering))
+}
+
+fn remap_num(n: &mut Option<NumRef>, map: &BTreeMap<u32, u32>) {
+    if let Some(n) = n.as_mut()
+        && n.num != 0
+    {
+        n.num = map.get(&n.num).copied().unwrap_or(0);
+    }
+}
+
+fn remap_para_props(p: &mut ParaProps, map: &BTreeMap<u32, u32>) {
+    remap_num(&mut p.numbering, map);
+    if let Some(c) = &mut p.fmt_change {
+        remap_num(&mut c.old.numbering, map);
+    }
+}
+
+/// Copy the source list definitions into the destination with fresh ids and return the old→new
+/// map. An empty map means the two documents already share the same numbering.
+fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u32> {
+    if Arc::ptr_eq(source, &s.doc.numbering) {
+        return BTreeMap::new();
+    }
+    let next_abs = s.doc.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
+    let mut abstracts = BTreeMap::new();
+    for (i, a) in source.abstracts.iter().enumerate() {
+        let id = next_abs.saturating_add(i as u32);
+        abstracts.insert(a.id, id);
+        Arc::make_mut(&mut s.doc.numbering).abstracts.push(AbstractNum { id, ..a.clone() });
+    }
+    let next_num = s.doc.numbering.nums.iter().map(|n| n.id.saturating_add(1)).max().unwrap_or(1).max(1);
+    let mut nums = BTreeMap::new();
+    for (i, n) in source.nums.iter().enumerate() {
+        let id = next_num.saturating_add(i as u32);
+        nums.insert(n.id, id);
+        let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
+        Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id, abstract_id, ..n.clone() });
+    }
+    nums
+}
+
+fn push_style(out: &mut Vec<String>, id: Option<&str>) {
+    if let Some(id) = id
+        && !id.is_empty()
+    {
+        out.push(id.to_string());
+    }
+}
+
+fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
+    if let Block::Table(t) = b {
+        push_style(out, t.props.style.as_deref());
+        for row in &t.rows {
+            for cell in &row.cells {
+                for cb in &cell.blocks {
+                    collect_table_styles(cb, out);
+                }
+            }
+        }
+    }
+}
+
+fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>) {
+    if !visited.insert(id.to_string()) || s.doc.styles.get(id).is_some() {
+        return;
+    }
+    let Some(mut st) = source.get(id).cloned() else { return };
+    for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()].into_iter().flatten() {
+        import_style_chain(s, source, dep, num_map, visited);
+    }
+    remap_para_props(&mut st.para, num_map);
+    if let Some(c) = &mut st.para_change {
+        remap_para_props(&mut c.old, num_map);
+    }
+    Arc::make_mut(&mut s.doc.styles).upsert(st);
+}
+
+fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
     {
-        return Ok(Pasted::Fragment(f.clone()));
+        let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
+        let numbering = s.clipboard_numbering.as_ref().unwrap_or(&s.doc.numbering).clone();
+        return Ok((Pasted::Fragment(f.clone()), styles, numbering));
     }
-    if let Some(f) = rich_fragment(s, v) {
-        return Ok(Pasted::Fragment(f));
+    if let Some(doc) = rich_document(v) {
+        let styles = doc.styles.clone();
+        let numbering = doc.numbering.clone();
+        return Ok((Pasted::Fragment(adopt(s, doc)), styles, numbering));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
-        Some(t) if !t.is_empty() => Ok(Pasted::Text(t)),
-        _ => Err(CmdError::Failed("the clipboard is empty".into())),
+        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone(), s.doc.numbering.clone())),
+        _ => Err(CmdError::ClipboardEmpty),
     }
 }
 
 /// [`paste_content`] as a fragment. Text becomes paragraphs with no formatting of their own.
 pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    Ok(match paste_content(s, v)? {
-        Pasted::Fragment(f) => f,
-        Pasted::Text(t) => Fragment::from_text(&t),
-    })
+    let (pasted, styles, numbering) = paste_content_with_styles(s, v)?;
+    let mut frag = pasted.into_fragment();
+    adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+    Ok(frag)
+}
+
+pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
+    let (pasted, source_styles, _) = clipboard_content(s, v)?;
+    s.forget_carried();
+    let mut fragment = pasted.into_fragment();
+    merge_formatting_from(s, &mut fragment, &source_styles);
+    Ok(fragment)
 }
 
 /// Paste plain text the way Keep Text Only does, which is what Word does with text that carries
@@ -362,6 +539,10 @@ pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
 /// Merge Formatting (#687): the pasted text takes the formatting where it lands — the paragraph's
 /// and the caret's — keeping only its emphasis (bold, italic, underline, strikethrough).
 pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
+    merge_formatting_from(s, frag, &s.doc.styles);
+}
+
+fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &StyleSheet) {
     let mut base = s.typing_props();
     base.ins = None;
     base.del = None;
@@ -370,24 +551,35 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
     let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
+            let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
             p.props = para.clone();
+            let mut start: usize = 0;
+            let mut objects = p.objects.as_slice();
             for run in &mut p.runs {
+                let end = start.saturating_add(run.len);
+                let text = p.text.get(start..end).unwrap_or_default();
+                start = end;
+                // Objects are ordered by their placeholders. Split once per run instead of
+                // searching the paragraph again for each field.
+                let count = if objects.is_empty() { 0 } else { text.matches(OBJ).count().min(objects.len()) };
+                let (run_objects, rest) = objects.split_at(count);
+                objects = rest;
                 let src = std::mem::replace(&mut run.props, base.clone());
-                // Emphasis in either script is kept for both, as the Bold and Italic buttons set
-                // it: text pasted into a run marked `w:cs` (Thai from a WPS or Word file) is drawn
-                // with the complex-script bold and italic.
-                if src.bold == Some(true) || src.bold_cs == Some(true) {
+                let e = emphasis_of(source_styles, &src);
+                let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para);
+                // Apply visible emphasis to both scripts, as the Bold and Italic buttons do.
+                if bold {
                     run.props.bold = Some(true);
                     run.props.bold_cs = Some(true);
                 }
-                if src.italic == Some(true) || src.italic_cs == Some(true) {
+                if italic {
                     run.props.italic = Some(true);
                     run.props.italic_cs = Some(true);
                 }
-                if src.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
-                    run.props.underline = src.underline;
+                if e.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
+                    run.props.underline = e.underline;
                 }
-                if src.strike == Some(true) {
+                if e.strike == Some(true) {
                     run.props.strike = Some(true);
                 }
                 run.props.link = src.link;
@@ -397,6 +589,63 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
             }
             p.touch();
         });
+    }
+}
+
+/// Only emphasis from the run and its character style chain can become direct formatting.
+fn emphasis_of(styles: &StyleSheet, src: &CharProps) -> CharProps {
+    let mut e = CharProps::default();
+    if let Some(id) = src.style.as_deref() {
+        for st in styles.chain(id) {
+            if st.kind == StyleKind::Character || st.kind == StyleKind::Paragraph {
+                e.overlay(&st.chr);
+            }
+        }
+    }
+    e.overlay(&CharProps { style: None, ..src.clone() });
+    e
+}
+
+/// Which of the run's own bold and italic its source text and stored field results show.
+/// Paragraph properties can choose the complex-script channel or provide its own toggle,
+/// which prevents borrowing Latin.
+fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps) -> (bool, bool) {
+    let shown = ResolvedChar::from(&CharProps {
+        cs: run.cs.or(para.cs),
+        rtl: run.rtl.or(para.rtl),
+        bold: run.bold,
+        italic: run.italic,
+        bold_cs: run.bold_cs.or(para.bold_cs.map(|_| false)),
+        italic_cs: run.italic_cs.or(para.italic_cs.map(|_| false)),
+        ..Default::default()
+    });
+    let (mut bold, mut italic) = (false, false);
+    let field_chars = objects.iter().filter_map(stored_field_text).flat_map(str::chars);
+    for ch in text.chars().chain(field_chars).filter(|c| wordcraft_layout::para::draws_something(*c)) {
+        if shown.uses_complex(ch) {
+            bold |= shown.bold_cs;
+            italic |= shown.italic_cs;
+        } else {
+            bold |= shown.bold;
+            italic |= shown.italic;
+        }
+        if bold && italic {
+            break;
+        }
+    }
+    (bold, italic)
+}
+
+/// A field whose text comes from its stored result. The fragment cannot reproduce the source's
+/// pagination, field-code view, or generated labels.
+fn stored_field_text(object: &InlineObject) -> Option<&str> {
+    let InlineObject::Field { instr, result, code: false, form, .. } = object else { return None };
+    if result.is_empty() || !form.is_empty() {
+        return None;
+    }
+    match wordcraft_layout::fields::field_name(instr).as_str() {
+        "ASK" | "SET" | "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => None,
+        _ => Some(result),
     }
 }
 
@@ -439,17 +688,20 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    let end = s.doc.insert_fragment(&at, &frag)?;
+    let (end, structural_breaks) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
     if track && let Some(before) = before_props {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
-    // paragraphs again. The last paragraph ends with the original mark and keeps it.
+    // paragraphs again. Structural heading pastes report the exact new-break bounds: at a
+    // paragraph boundary those differ from the caret-to-end range (and at the end the caret
+    // still points at the original paragraph).
     if let Some(r) = rid
         && at.story == end.story
         && at.path.parent() == end.path.parent()
     {
-        for i in at.path.last()..end.path.last() {
+        let (from, to) = structural_breaks.unwrap_or((at.path.last(), end.path.last()));
+        for i in from..to {
             if let Ok(p) = s.doc.para_mut(at.story, &at.path.with_last(i)) {
                 p.mark.ins = Some(r);
                 p.mark.del = None;

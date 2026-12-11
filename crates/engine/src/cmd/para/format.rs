@@ -18,9 +18,8 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+    for at in crate::cmd::selected_positions(s) {
+        let para = s.doc.para_mut(at.story, &at.path)?;
         f(&mut para.props);
         para.touch();
     }
@@ -119,16 +118,16 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    for at in crate::cmd::selected_positions(s) {
+        let story = at.story;
+        let Some(para) = s.doc.para(story, &at.path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
             .frame
             .as_ref()
             .filter(|frame| frame.anchor_lock.is_none())
             .and_then(|_| para.props.frame.as_ref().and_then(|frame| frame.anchor_lock));
-        let para = s.doc.para_mut(story, &path)?;
+        let para = s.doc.para_mut(story, &at.path)?;
         para.props.overlay(&props);
         if let (Some(anchor_lock), Some(frame)) = (anchor_lock, para.props.frame.as_mut()) {
             frame.anchor_lock = Some(anchor_lock);
@@ -153,28 +152,42 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             points(props.indent_right.is_some() || end.is_some(), props.indent_right_chars),
             points(props.indent_first.is_some(), props.indent_first_chars),
         ];
-        let Some(para) = s.doc.para(story, &path) else { continue };
+        let Some(para) = s.doc.para(story, &at.path) else { continue };
         let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
         let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
         if l || r || f {
-            s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
+            s.doc.para_mut(story, &at.path)?.props.cancel_char_indents(l, r, f);
         }
     }
     sel_result(s)
 }
 
+/// A list item that moves to another level takes that level's indents: a direct indent (a ruler
+/// drag, a pasted block, a Word file's `w:ind`) would otherwise win over them and leave the item
+/// out of line with its level (#4287).
+pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
+    p.indent_left = None;
+    p.indent_first = None;
+    p.indent_left_chars = None;
+    p.indent_first_chars = None;
+}
+
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for at in crate::cmd::selected_positions(s) {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
-            Some(n) => para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_add(1).min(8) }),
+            Some(n) => {
+                let level = n.level.saturating_add(1).min(8);
+                para.props.numbering = Some(NumRef { num: n.num, level });
+                if level != n.level {
+                    drop_direct_indents(&mut para.props);
+                }
+            }
             None => {
                 para.props.indent_left = Some(((left / tab).floor() + 1.0) * tab);
                 para.props.cancel_char_indents(true, false, false);
@@ -186,17 +199,21 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for at in crate::cmd::selected_positions(s) {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
-            Some(n) => para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_sub(1) }),
+            Some(n) => {
+                let level = n.level.saturating_sub(1);
+                para.props.numbering = Some(NumRef { num: n.num, level });
+                if level != n.level {
+                    drop_direct_indents(&mut para.props);
+                }
+            }
             None => {
                 para.props.indent_left = Some((((left / tab).ceil() - 1.0) * tab).max(0.0));
                 para.props.cancel_char_indents(true, false, false);

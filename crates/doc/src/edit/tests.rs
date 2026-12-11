@@ -577,6 +577,163 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
 }
 
 #[test]
+fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
+    let small = para_block(Paragraph::with_text("small", CharProps::default()));
+    let mut p = Paragraph::new();
+    for _ in 0..3 {
+        p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    }
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    let mut blocks = vec![Block::Para(p)];
+    let mut d = doc(&["x"]);
+    let mut budget = BoxBudget::new();
+    let mut remaining = 1usize;
+    let (_, during) = crate::test_log::warnings(|| {
+        d.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, &mut |doc, bl| {
+            if remaining > 0 {
+                remaining -= 1;
+                doc.try_add_part(PartKind::TextBox, bl)
+            } else {
+                Err(DocError::Invalid("no free part id".into()))
+            }
+        });
+    });
+    assert!(during.is_empty(), "must not log once per failing box: {during:?}");
+    let Some(Block::Para(p)) = blocks.first() else { panic!() };
+    let got: Vec<bool> = p.objects.iter().map(|o| matches!(o, InlineObject::Shape { story: Some(_), .. })).collect();
+    assert_eq!(got, [true, false, false], "first box allocates, remaining two stay empty");
+    assert_eq!(budget.alloc.failed, 2);
+
+    let (_, summary) = crate::test_log::warnings(|| budget.alloc.warn());
+    assert_eq!(summary.len(), 1, "must log one summary warning: {summary:?}");
+    assert!(summary[0].starts_with("adopt_text_box:"), "{summary:?}");
+    assert!(summary[0].contains("2 text boxes are left empty"), "{summary:?}");
+    assert!(summary[0].contains("no free part id"), "{summary:?}");
+}
+
+#[test]
+fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
+    let make_src = || {
+        let mut src = Document::new();
+        let tb1 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("note box", CharProps::default()))]);
+        let tb2 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 1", CharProps::default()))]);
+        let tb3 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 2", CharProps::default()))]);
+        let mut note_para = Paragraph::with_text("fn", CharProps::default());
+        note_para.insert_object(2, box_shape(Some(tb1)), &CharProps::default()).unwrap();
+        let fn_id = src.add_part(PartKind::Footnote, vec![para_block(note_para)]);
+        let mut body_para = Paragraph::with_text("hi", CharProps::default());
+        body_para
+            .insert_object(
+                2,
+                InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+        body_para.insert_object(0, box_shape(Some(tb2)), &CharProps::default()).unwrap();
+        body_para.insert_object(0, box_shape(Some(tb3)), &CharProps::default()).unwrap();
+        src.body = vec![para_block(body_para)];
+        src
+    };
+
+    // adopt_blocks: note + body failures combine into one summary warning.
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.adopt_blocks_with(make_src(), false, &mut perms, &mut |_, _| Err(DocError::Invalid("no free part id".into())))
+    });
+    assert_eq!(warned.len(), 1, "adopt_blocks must log once across notes and body: {warned:?}");
+    assert!(warned[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{warned:?}");
+
+    // adopt_with + insert_fragment: zero warnings during adopt_with, one combined warning on insert_fragment.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
+    let (_, during_insert) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(during_insert.len(), 1, "insert_fragment must log one combined warning: {during_insert:?}");
+    assert!(during_insert[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_insert:?}");
+
+    // adopt_with + adopt_fragment: one combined warning, and pending count is drained.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+    let (_, during_frag) = crate::test_log::warnings(|| d.adopt_fragment_with(&frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert_eq!(during_frag.len(), 1, "adopt_fragment must log one combined warning: {during_frag:?}");
+    assert!(during_frag[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_frag:?}");
+    // A subsequent paste with no failures must not re-log the drained note failures.
+    let (_, after) = crate::test_log::warnings(|| d.adopt_fragment(&Fragment::from_text("ok")));
+    assert!(after.is_empty(), "{after:?}");
+}
+
+fn source_with_boxed_note(note_boxes: usize, body_boxes: usize) -> Document {
+    let mut source = Document::new();
+    let textbox = source.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("box", CharProps::default()))]);
+    let mut note = Paragraph::with_text("note", CharProps::default());
+    for _ in 0..note_boxes {
+        note.insert_object(note.len(), box_shape(Some(textbox)), &CharProps::default()).unwrap();
+    }
+    let note_id = source.add_part(PartKind::Footnote, vec![para_block(note)]);
+    let mut body = Paragraph::with_text("body", CharProps::default());
+    body.insert_object(
+        body.len(),
+        InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: note_id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    for _ in 0..body_boxes {
+        body.insert_object(body.len(), box_shape(Some(textbox)), &CharProps::default()).unwrap();
+    }
+    source.body = vec![para_block(body)];
+    source
+}
+
+#[test]
+fn deferred_adoptions_warn_only_for_the_fragment_inserted() {
+    let mut d = doc(&["destination"]);
+    let ((first, second), during_adopt) = crate::test_log::warnings(|| {
+        let first = d.adopt_with_allocator(source_with_boxed_note(1, 1), false, &mut |_, _| Err(DocError::Invalid("first note".into())));
+        let second = d.adopt_with_allocator(source_with_boxed_note(2, 1), false, &mut |_, _| Err(DocError::Invalid("second note".into())));
+        (first, second)
+    });
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+
+    let (_, first_paste) =
+        crate::test_log::warnings(|| d.insert_fragment_with(&Pos::body(0, 0), &first, &mut |_, _| Err(DocError::Invalid("body".into()))).unwrap());
+    assert_eq!(first_paste.len(), 1, "{first_paste:?}");
+    assert!(first_paste[0].starts_with("adopt_text_box: 2 text boxes are left empty"), "{first_paste:?}");
+    assert!(first_paste[0].contains("first note"), "{first_paste:?}");
+
+    let (_, second_paste) = crate::test_log::warnings(|| d.adopt_fragment_with(&second.clone(), &mut |_, _| Err(DocError::Invalid("body".into()))));
+    assert_eq!(second_paste.len(), 1, "{second_paste:?}");
+    assert!(second_paste[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{second_paste:?}");
+    assert!(second_paste[0].contains("second note"), "{second_paste:?}");
+
+    let (_, discarded) = crate::test_log::warnings(|| drop((first, second)));
+    assert!(discarded.is_empty(), "consumed reports must stay consumed across clones: {discarded:?}");
+}
+
+#[test]
+fn an_abandoned_fragment_warns_after_a_real_insert_failure() {
+    let mut d = doc(&["destination"]);
+    let (result, failed_insert) = crate::test_log::warnings(|| {
+        let frag = d.adopt_with_allocator(source_with_boxed_note(1, 0), false, &mut |_, _| Err(DocError::Invalid("abandoned note".into())));
+        d.insert_fragment(&Pos::body(10, 0), &frag)
+    });
+    assert!(matches!(result, Err(DocError::BadPath(_))), "{result:?}");
+    assert_eq!(failed_insert.len(), 1, "{failed_insert:?}");
+    assert!(failed_insert[0].starts_with("adopt_text_box: 1 text box is left empty"), "{failed_insert:?}");
+    assert!(failed_insert[0].contains("abandoned note"), "{failed_insert:?}");
+
+    let (_, unrelated) = crate::test_log::warnings(|| d.insert_fragment(&Pos::body(0, 0), &Fragment::from_text("unrelated ")).unwrap());
+    assert!(unrelated.is_empty(), "{unrelated:?}");
+    assert_eq!(d.plain_text(crate::StoryRef::Body), "unrelated destination");
+}
+
+#[test]
 fn many_boxes_sharing_one_story_paste_with_their_text() {
     // Review of #3874: a document converted from PDF has thousands of boxes showing story
     // data they share. 64 boxes x a 1 MiB block is 64 MiB counted per box (over the 32 MiB
@@ -1176,7 +1333,7 @@ fn insert_fragment_remaps_conflicting_media_keys() {
         fx: Default::default(),
         ole: None,
     });
-    let frag = Fragment { blocks: vec![Block::Para(p)], parts: Default::default(), media: frag_media };
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), frag_media);
 
     let pos = Pos::body(0, 0);
     d.insert_fragment(&pos, &frag).unwrap();
@@ -1232,7 +1389,7 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
         effects: Default::default(),
         extra: Default::default(),
     });
-    let frag = Fragment { blocks: vec![Block::Para(top_para)], parts, media: frag_media };
+    let frag = Fragment::new(vec![Block::Para(top_para)], parts, frag_media);
 
     let adopted = d.adopt_fragment(&frag);
     assert_eq!(d.media["image1.png"].as_slice(), &[1, 1, 1]);
@@ -1407,4 +1564,170 @@ fn copy_range_from_cell_into_para_after_table() {
         })
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
+}
+
+/// A heading fragment copied from the middle of its text keeps the run's heading style but not
+/// the paragraph mark; pasting it inline must not create a new heading paragraph.
+#[test]
+fn partial_heading_text_pastes_inline_without_a_paragraph_mark() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 6), &Pos::body(0, 10));
+    assert!(!frag.includes_paragraph_boundary, "selecting Beta ends at the text end, not the paragraph mark");
+
+    let mut d = doc(&["leftright"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "leftBetaright");
+    assert_eq!(
+        d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(),
+        None,
+        "the destination paragraph keeps its own style"
+    );
+}
+
+/// A heading copied from its start through the paragraph mark remains a structural paste.
+#[test]
+fn whole_heading_copy_still_pastes_as_a_heading_paragraph() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 10));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["leftright"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nAlpha Beta\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+}
+
+/// A structural paste that ends in a table returns the paragraph after it, not a table path.
+#[test]
+fn heading_fragment_ending_in_a_table_returns_a_paragraph_position() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut d = doc(&["left|right"]);
+    let end = d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert!(d.para(end.story, &end.path).is_some(), "the returned caret must be in a paragraph");
+    assert_ne!(end.path.last(), 0, "the caret must not point at the pasted table");
+}
+
+/// The boundary metadata must not depend on which end of the selection was dragged first.
+#[test]
+fn copy_range_backwards_matches_forwards() {
+    let mut src = doc(&["Alpha", "Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let forward = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 4));
+    let backward = src.copy_range(&Pos::body(1, 4), &Pos::body(0, 0));
+    assert!(forward.includes_paragraph_boundary);
+    assert_eq!(backward, forward);
+}
+
+/// Select Paragraph ends at offset 0 of the next paragraph: that includes the previous mark but
+/// not the next paragraph itself. The empty endpoint stays in the fragment so ordinary paste
+/// keeps the paragraph break, while structural heading paste drops it before inserting.
+#[test]
+fn select_paragraph_copy_ends_at_next_paragraph_start_without_extra_pasted_paragraph() {
+    let mut src = doc(&["Heading", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert!(frag.includes_paragraph_boundary);
+    assert_eq!(frag.blocks.len(), 2, "the endpoint block carries the paragraph mark for inline paste");
+
+    let mut d = doc(&["target"]);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Normal".into());
+    d.insert_fragment(&Pos::body(0, 3), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "tar\nHeading\nget");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().props.style.as_deref(), Some("Normal"));
+}
+
+/// `nav.copy` on a section whose last heading is an empty numbered paragraph ends at that
+/// paragraph's offset 0. It is a selected block, not the endpoint marker of Select Paragraph,
+/// and must survive a structural paste.
+#[test]
+fn nav_style_copy_keeps_a_real_empty_numbered_heading() {
+    let mut src = doc(&["One", "", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    let empty = src.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    empty.props.style = Some("Heading2".into());
+    empty.props.numbering = Some(crate::props::NumRef { num: 1, level: 1 });
+    src.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.style = Some("Heading1".into());
+
+    let frag = src.copy_range_keeping_endpoint(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert!(frag.includes_paragraph_boundary);
+    assert!(!frag.trailing_endpoint_is_placeholder, "the empty heading is selected");
+    assert_eq!(frag.blocks.len(), 2);
+
+    let mut d = doc(&["target"]);
+    d.insert_fragment(&Pos::body(0, 3), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "tar\nOne\n\nget", "the empty heading is pasted");
+    let p = d.para(StoryRef::Body, &Path::top(2)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading2"));
+    assert_eq!(p.props.numbering, Some(crate::props::NumRef { num: 1, level: 1 }));
+}
+
+/// A tracked structural heading paste into the middle of a paragraph makes two new breaks; the
+/// destination's own mark stays past them so it is not marked as an insertion.
+#[test]
+fn tracked_heading_paste_marks_only_the_two_new_breaks() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["leftright"]);
+    d.settings.track_changes = true;
+    let at = Pos::body(0, 4);
+    let end = d.insert_fragment(&at, &frag).unwrap();
+    // Mirror the engine's inserted-break marking (paste.rs `insert_as_is`).
+    for i in at.path.last()..end.path.last() {
+        if let Ok(p) = d.para_mut(at.story, &at.path.with_last(i)) {
+            p.mark.ins = Some(1);
+            p.mark.del = None;
+        }
+    }
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nHeading\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1), "break before the heading");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, Some(1), "break after the heading");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().mark.ins, None, "the original mark stays untracked");
+}
+
+#[test]
+fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    assert!(frag.includes_paragraph_boundary);
+
+    for at_start in [true, false] {
+        let mut d = doc(&["target"]);
+        d.settings.track_changes = true;
+        let at = Pos::body(0, if at_start { 0 } else { 6 });
+        let (end, breaks) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+        for i in from..to {
+            if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
+                p.mark.ins = Some(1);
+                p.mark.del = None;
+            }
+        }
+        if at_start {
+            assert_eq!(d.plain_text(StoryRef::Body), "Heading\ntarget");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1));
+            assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, None, "original mark stays untracked");
+        } else {
+            assert_eq!(d.plain_text(StoryRef::Body), "target\nHeading");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, None, "original mark stays untracked");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, Some(1));
+        }
+        assert!(end.path.last() < 3);
+    }
 }

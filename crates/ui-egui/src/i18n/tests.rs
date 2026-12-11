@@ -149,6 +149,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("ro", &["ro", "ro-RO", "ro-MD"], Some("Română")),
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
+    ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
@@ -368,6 +369,32 @@ fn the_flatpak_manifest_pins_the_craft_i18n_rev() {
     assert!(manifest.contains("CRAFT_I18N_DIR: /run/build/wordcraft/craft-i18n"), "the build embeds the catalogs");
 }
 
+/// The macOS bundle declares the registered UI languages for AppKit's system dialogs.
+#[test]
+fn the_macos_bundle_declares_the_registered_languages() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let plist = std::fs::read_to_string(root.join("packaging/macos/Info.plist.in")).unwrap();
+    let (_, localizations) = plist.split_once("<key>CFBundleLocalizations</key>").expect("CFBundleLocalizations key");
+    let localizations = localizations.trim_start().strip_prefix("<array>").expect("CFBundleLocalizations array");
+    let (localizations, _) = localizations.split_once("</array>").expect("end of CFBundleLocalizations array");
+    let mut declared = std::collections::BTreeSet::new();
+    for entry in localizations.split("<string>").skip(1) {
+        let (tag, _) = entry.split_once("</string>").expect("end of localization tag");
+        assert!(declared.insert(tag), "duplicate CFBundleLocalizations entry: {tag}");
+    }
+    let expected: std::collections::BTreeSet<_> = LANGUAGES
+        .iter()
+        .map(|language| match language.code {
+            "zh-hans" => "zh-Hans",
+            "zh-hant" => "zh-Hant",
+            "pt-br" => "pt-BR",
+            "sr-latn" => "sr-Latn",
+            code => code,
+        })
+        .collect();
+    assert_eq!(declared, expected, "CFBundleLocalizations must match LANGUAGES");
+}
+
 /// A right-to-left test language whose catalog is `source`, bound as the current language.
 fn arabic_fixture(ctx: &egui::Context, source: &'static str) -> Lang {
     fixture_host(ctx, "ar", source)
@@ -448,4 +475,62 @@ fn diagram_tab_display_keeps_the_legacy_identity() {
     assert_eq!(get("preview", "SmartArt Design"), Some("Diagram-Preview-FX"));
     assert_eq!(location("SmartArt Design › Diagram Styles"), "Diagram-FX › Styles-FX");
     apply_language(Lang::EN);
+}
+
+#[test]
+fn macro_and_report_entries_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Macros…"), "宏…");
+    assert_eq!(tr(zh, "Enhanced Tools"), "增强工具");
+    assert_eq!(tr(zh, "Macro result"), "宏执行结果");
+    assert_eq!(tr(zh, "Apply Heading Styles"), "套用标题样式");
+    assert_eq!(tr(zh, "Clean Manual Numbering"), "清理手动编号");
+    assert_eq!(tr(zh, "Clean Unused Styles"), "清理垃圾样式");
+    assert_eq!(tr(zh, "Select All Tables"), "选中所有表格");
+    assert_eq!(tr(zh, "name"), "按样式名称");
+    assert_eq!(tr(zh, "outline"), "按大纲级别");
+    assert_eq!(tr(zh, "prefix"), "按编号前缀");
+    assert_eq!(tr(zh, "keep"), "保持原样");
+    assert_eq!(tr(zh, "No unused styles found."), "未发现未使用的样式。");
+    assert_eq!(tr(zh, "All table cells are selected."), "已选中所有表格单元格。");
+}
+
+#[test]
+fn restored_style_management_entries_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Show:"), "显示：");
+    assert_eq!(tr(zh, "Styles in use"), "使用中的样式");
+    assert_eq!(tr(zh, "All styles"), "全部样式");
+    assert_eq!(tr(zh, "Custom styles"), "自定义样式");
+    assert_eq!(tr(zh, "No styles match this filter."), "没有符合该筛选条件的样式。");
+    assert_eq!(tr(zh, "Used in {count} places"), "使用此样式：{count} 处");
+    assert_eq!(tr(zh, "Used in 1 place"), "使用此样式：1 处");
+    assert_eq!(tr(zh, "Import/Export…"), "导入/导出…");
+    assert_eq!(tr(zh, "Template"), "模板");
+    assert_eq!(tr(zh, "Export"), "导出");
+}
+
+#[test]
+fn chinese_font_section_and_all_heading_targets_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Chinese & East Asian Fonts"), "中文 / 东亚字体");
+    assert_eq!(tr(zh, "Normal"), "正文");
+    for (en, cn) in [
+        ("Heading 1", "标题 1"),
+        ("Heading 2", "标题 2"),
+        ("Heading 3", "标题 3"),
+        ("Heading 4", "标题 4"),
+        ("Heading 5", "标题 5"),
+        ("Heading 6", "标题 6"),
+        ("Heading 7", "标题 7"),
+        ("Heading 8", "标题 8"),
+        ("Heading 9", "标题 9"),
+    ] {
+        assert_eq!(tr(zh, en), cn, "{en}");
+    }
+    assert_eq!(tr(zh, "Keep as is"), "保持原样");
+    assert_eq!(tr(zh, "Body text"), "正文");
 }

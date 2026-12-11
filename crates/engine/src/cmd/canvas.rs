@@ -362,10 +362,14 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     if !copied {
         return Err(CmdError::Failed("the member vanished".into()));
     }
-    s.clipboard_text = f.clipboard_text();
-    s.clip_history.push(&f, &s.clipboard_text);
-    s.clipboard = Some(f);
-    Ok(super::edit::copy_result(s))
+    let text = f.clipboard_text();
+    let r = super::edit::copy_result(s, f, text)?;
+    if let Some(f) = &s.clipboard {
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
+    }
+    Ok(r)
 }
 
 /// Take member `index` out of the canvas at `pos`; the canvas stays selected.

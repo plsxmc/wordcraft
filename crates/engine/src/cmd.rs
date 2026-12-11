@@ -4,6 +4,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod caret;
 pub mod chart;
+pub mod cleanup_tools;
 pub mod citations;
 pub mod column;
 pub mod connectors;
@@ -18,6 +19,7 @@ pub mod find_pattern;
 pub mod fmt_revisions;
 pub mod font;
 pub mod format;
+pub mod heading_tools;
 pub mod index;
 pub mod ink_shape;
 pub mod insert;
@@ -26,6 +28,7 @@ pub mod lists;
 pub mod mailings;
 pub mod md_source;
 pub mod moves;
+pub mod nav;
 pub mod objects;
 pub mod options;
 pub mod outline;
@@ -65,10 +68,13 @@ pub fn registry() -> Registry {
     let mut v = Vec::new();
     v.extend(text::specs());
     v.extend(caret::specs());
+    v.extend(nav::specs());
     v.extend(column::specs());
     v.extend(edit::specs());
     v.extend(paste::specs());
     v.extend(format::specs());
+    v.extend(heading_tools::specs());
+    v.extend(cleanup_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());
@@ -142,17 +148,34 @@ pub fn sel_result(s: &Session) -> CmdResult {
     Ok(json!({"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus)}))
 }
 
-/// The paragraphs the selection covers: those between its ends (not the next one when it ends at
-/// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
-/// column), just the cells' own.
+/// The paths the selection covers, without their stories. Only for read-only checks that do not
+/// resolve a paragraph: a disjoint column can span stories, so editing consumers must use
+/// [`selected_positions`] and resolve each paragraph with its own story.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
-    if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
-    {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+    selected_positions(s).into_iter().map(|p| p.path).collect()
+}
+
+/// The paragraphs the selection covers, with the story each one belongs to. A disjoint column can
+/// span stories (a body table and a header table at the same cell coordinates), so callers that
+/// edit paragraphs must not resolve every path in the focus story.
+pub fn selected_positions(s: &Session) -> Vec<Pos> {
+    // WordCraft-Nav: a style "Select All Instances" is a disjoint column of paragraphs, not a
+    // table cell range. Honour its segments whatever produced them, so formatting applies only to
+    // the matching paragraphs and not to everything between the first and last instance.
+    if let Some(segs) = s.column_segments() {
+        // Select All on a widely used style can produce thousands of segments. Keep a set of the
+        // already emitted paragraph keys instead of rescanning `out` for every segment.
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<Pos> = Vec::new();
+        for (a, _) in segs {
+            if seen.insert((a.story, a.path.clone())) {
+                out.push(Pos { story: a.story, path: a.path.clone(), off: 0 });
+            }
+        }
+        return out;
     }
     let (a, b) = s.sel.ordered();
-    s.doc.para_paths_in(&a, &b)
+    s.doc.para_paths_in(&a, &b).into_iter().map(|path| Pos { story: a.story, path, off: 0 }).collect()
 }
 
 /// What one selection deletion actually did, for IME outcome classification.
@@ -210,12 +233,19 @@ pub fn new_revision(s: &mut Session, kind: RevisionKind) -> u32 {
         .iter()
         .enumerate()
         .rev()
-        .find(|(i, r)| r.kind == kind && r.author == s.author && r.date == date && r.move_name.is_none() && held != Some(*i as u32))
+        .find(|(i, r)| r.kind == kind && r.author == s.author && r.instant() == date && r.move_name.is_none() && held != Some(*i as u32))
     {
         return i as u32;
     }
-    s.doc.revisions.push(Revision { kind, author: s.author.clone(), date, move_name: None });
+    s.doc.revisions.push(made_revision(kind, s.author.clone(), date));
     (s.doc.revisions.len() - 1) as u32
+}
+
+/// A revision record for a change made at `utc` (ISO 8601, UTC): dated in local wall-clock time,
+/// as Word writes `w:date`, with the UTC time beside it, so a save writes it as it is (#6851).
+pub fn made_revision(kind: RevisionKind, author: String, utc: String) -> Revision {
+    let date = crate::io_ext::word_date(&utc, local_offset_secs).unwrap_or_else(|| utc.clone());
+    Revision::made_at(kind, author, date, utc)
 }
 
 /// Whether the paragraph at `path` is followed by another paragraph in the same container (so
@@ -506,6 +536,7 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
         let para = s.doc.para_mut(at.story, &at.path)?;
         if n.level > 0 {
             para.props.numbering = Some(wordcraft_doc::props::NumRef { num: n.num, level: n.level - 1 });
+            para::drop_direct_indents(&mut para.props);
             para.touch();
         } else {
             leave_list(para);
@@ -556,6 +587,10 @@ pub fn iso_from_unix_secs(secs: u64) -> String {
 
 /// Seconds since the Unix epoch (UTC): the system clock, or the browser's on the web.
 pub fn now_unix() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -569,15 +604,83 @@ pub fn now_unix() -> u64 {
     }
 }
 
-/// ISO-8601 timestamp (UTC, seconds).
+/// ISO-8601 timestamp (UTC, seconds): the clock, for an event that happened now -- a comment, a
+/// tracked change, a version. Not for what a saved or exported file records: see [`saved_iso`].
 pub fn now_iso() -> String {
     iso_from_unix_secs(now_unix())
 }
 
+/// The timestamp a saved or exported file records (its created and modified properties):
+/// `SOURCE_DATE_EPOCH` when it holds a non-negative whole number of seconds, else the clock. With
+/// it set, separate conversions of unchanged input can produce the same bytes. Repeated saves
+/// of one session still advance the document revision
+/// (<https://reproducible-builds.org/specs/source-date-epoch/>).
+///
+/// The clock stays in [`now_iso`]: an editing event's time is not the file's, and pinning it would
+/// misdate comments and tracked changes.
+///
+/// A value that is set but not one of those is ignored with a warning, so a build that meant to
+/// pin its dates hears that it did not.
+pub fn saved_iso() -> String {
+    let raw = std::env::var("SOURCE_DATE_EPOCH").ok();
+    if let Some(problem) = epoch_problem(raw.as_deref()) {
+        log::warn!("{problem}");
+    }
+    iso_from_unix_secs(pinned_or(|_| raw.clone(), now_unix))
+}
+
+/// Why `SOURCE_DATE_EPOCH` is set and still not used, for a caller with no logger to say so (the
+/// command line). `None` when it is unset, empty, or a value [`saved_iso`] takes.
+pub fn source_date_epoch_problem() -> Option<String> {
+    epoch_problem(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())
+}
+
+/// An empty value counts as unset, as a CI file's `SOURCE_DATE_EPOCH=` with nothing after it
+/// means; anything else that does not pin a date is worth a warning.
+fn epoch_problem(value: Option<&str>) -> Option<String> {
+    let v = value?;
+    if v.trim().is_empty() || pinned(v).is_some() {
+        return None;
+    }
+    Some(format!(
+        "SOURCE_DATE_EPOCH={v:?} is not a whole number of seconds from 1970 to 9999-12-31, so saved and exported files take the clock's date"
+    ))
+}
+
+/// The seconds a `SOURCE_DATE_EPOCH` value pins, if it pins any.
+fn pinned(v: &str) -> Option<u64> {
+    v.trim().parse::<u64>().ok().filter(|secs| *secs <= LAST_DATE)
+}
+
+/// [`saved_iso`]'s choice, with the environment and the clock given so a test can show which wins.
+pub(crate) fn pinned_or(get: impl Fn(&str) -> Option<String>, clock: impl Fn() -> u64) -> u64 {
+    get("SOURCE_DATE_EPOCH").as_deref().and_then(pinned).unwrap_or_else(clock)
+}
+
+/// The last date a document can record, as Unix seconds: 9999-12-31T23:59:59Z. A year runs to
+/// four digits in `xsd:dateTime`, which is what a .docx core property holds, so a value past this
+/// would be written as something no reader accepts -- `292277026596-12-04T15:30:07Z` for
+/// `i64::MAX`. Such a value is left to the clock, as a malformed one is.
+const LAST_DATE: u64 = 253_402_300_799;
+
 /// The local time zone's offset from UTC in seconds (east positive) at `unix`, daylight saving
 /// included: the system's zone, or the browser's on the web. 0 (UTC) when it can't be found.
 pub fn local_offset_secs(unix: u64) -> i64 {
+    #[cfg(test)]
+    if let Some(zone) = TEST_ZONE.with(std::cell::Cell::get) {
+        return zone(unix);
+    }
     system_offset_secs(unix).clamp(-26 * 3600, 26 * 3600)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The clock [`now_unix`] reads on this thread in place of the system's, so a test can make
+    /// edits at the instants it needs.
+    pub static TEST_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The zone [`local_offset_secs`] gives on this thread in place of the system's. CI runs on
+    /// UTC, where local time is UTC, so a test sets a zone that isn't to tell them apart.
+    pub static TEST_ZONE: std::cell::Cell<Option<fn(u64) -> i64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -708,5 +811,58 @@ mod iso_tests {
         assert_eq!(civil_from_days(-99_000_000), (-269_083, 3, 17));
         // The extremes must not overflow or panic (i128 intermediates).
         let _ = (civil_from_days(i64::MAX), civil_from_days(i64::MIN));
+    }
+}
+
+#[cfg(test)]
+mod saved_time_tests {
+    use super::{epoch_problem, iso_from_unix_secs, pinned_or};
+
+    /// What a saved or exported file records: `SOURCE_DATE_EPOCH` when it holds a non-negative
+    /// whole number of seconds, the clock whenever it does not. The environment and the clock are
+    /// given here rather than set, so no test changes this process's environment -- that is
+    /// `unsafe` under edition 2024 and would reach every test beside it.
+    #[test]
+    fn a_pinned_epoch_is_preferred_and_the_clock_answers_otherwise() {
+        let env = |v: Option<&'static str>| move |_: &str| v.map(str::to_owned);
+        let clock = || 1_000_000;
+        assert_eq!(pinned_or(env(Some("1791208980")), clock), 1_791_208_980, "the variable wins");
+        assert_eq!(pinned_or(env(Some("0")), clock), 0, "the epoch itself counts");
+        assert_eq!(pinned_or(env(Some("  1791208980  ")), clock), 1_791_208_980, "spaces around it are allowed");
+        // The last date a document can write is honoured; past it the year would not fit
+        // `xsd:dateTime` and the clock answers instead.
+        assert_eq!(pinned_or(env(Some("253402300799")), clock), 253_402_300_799);
+        assert_eq!(iso_from_unix_secs(253_402_300_799), "9999-12-31T23:59:59Z");
+        for ignored in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("-1"),
+            Some("later"),
+            Some("1791208980.5"),
+            Some("99999999999999999999"),
+            Some("253402300800"),
+            Some("9223372036854775807"),
+        ] {
+            assert_eq!(pinned_or(env(ignored), clock), 1_000_000, "{ignored:?} leaves it to the clock");
+        }
+        // Only that variable is read.
+        assert_eq!(pinned_or(|name: &str| (name == "TZ").then(|| "1791208980".to_owned()), clock), 1_000_000);
+        // And it reaches the stamp as that instant, not as something near it.
+        assert_eq!(iso_from_unix_secs(pinned_or(env(Some("1791208980")), clock)), "2026-10-05T14:03:00Z");
+    }
+
+    /// A value that is set and still ignored is reported, so a build that meant to pin its dates
+    /// hears that it did not (noted in review). Unset and empty say nothing: an empty value is
+    /// how a CI file leaves the variable off.
+    #[test]
+    fn a_set_but_unusable_epoch_is_reported_and_nothing_else_is() {
+        for quiet in [None, Some(""), Some("   "), Some("0"), Some("1791208980"), Some(" 1791208980 "), Some("253402300799")] {
+            assert_eq!(epoch_problem(quiet), None, "{quiet:?}");
+        }
+        for loud in ["later", "-1", "1791208980.5", "1e9", "253402300800", "99999999999999999999"] {
+            let problem = epoch_problem(Some(loud)).unwrap_or_else(|| panic!("{loud:?} should be reported"));
+            assert!(problem.contains(&format!("{loud:?}")) && problem.contains("clock"), "{problem}");
+        }
     }
 }

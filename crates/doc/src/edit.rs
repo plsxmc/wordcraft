@@ -23,9 +23,44 @@ pub struct Fragment {
     /// Media items referenced by objects in this fragment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::byte_store")]
     pub media: BTreeMap<String, Arc<Vec<u8>>>,
+    #[serde(skip)]
+    box_alloc: DeferredBoxAlloc,
+    /// Whether the copy ended at a paragraph mark. A heading copied with its paragraph mark is a
+    /// section; a partial heading-text selection without one must paste inline.
+    #[serde(default)]
+    pub includes_paragraph_boundary: bool,
+    /// Whether the last empty block is only the endpoint of a range ending at the next paragraph's
+    /// start. Structural paste drops that marker, but preserves a real empty heading copied by
+    /// `nav.copy` (which also ends at offset 0 of its last paragraph).
+    #[serde(default)]
+    pub trailing_endpoint_is_placeholder: bool,
 }
 
 impl Fragment {
+    /// A fragment from its blocks and the stories and media they reference.
+    pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+        Self {
+            blocks,
+            parts,
+            media,
+            includes_paragraph_boundary: false,
+            trailing_endpoint_is_placeholder: false,
+            box_alloc: DeferredBoxAlloc::default(),
+        }
+    }
+
+    /// Mark a copy that ended at a paragraph mark so structural heading paste can keep its blocks.
+    pub fn with_paragraph_boundary(mut self, includes: bool) -> Self {
+        self.includes_paragraph_boundary = includes;
+        self
+    }
+
+    /// Mark the last empty block as an endpoint marker rather than a selected empty paragraph.
+    pub fn with_trailing_endpoint_placeholder(mut self, is_placeholder: bool) -> Self {
+        self.trailing_endpoint_is_placeholder = is_placeholder;
+        self
+    }
+
     /// Text box story IDs referenced by the fragment's objects in document order, falling
     /// back to the parts map's keys if no inline objects reference them.
     fn text_box_ids(&self) -> Vec<u32> {
@@ -242,6 +277,64 @@ const MAX_PASTED_BOXES: usize = 4096;
 /// are shared between those stories, not copied, so they are not charged per box.
 const MAX_PASTED_BOX_BYTES: usize = 32 << 20;
 
+/// The allocation failures to report for one paste. Copy limits are tracked separately.
+#[derive(Debug, Default)]
+struct BoxAllocFailures {
+    failed: usize,
+    error: Option<String>,
+}
+
+impl BoxAllocFailures {
+    fn merge(&mut self, other: Self) {
+        self.failed = self.failed.saturating_add(other.failed);
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+
+    fn warn(&self) {
+        if self.failed > 0 {
+            let reason = self.error.as_deref().unwrap_or("no free part id");
+            let noun = if self.failed == 1 { "text box is" } else { "text boxes are" };
+            log::warn!("adopt_text_box: {} {noun} left empty; cannot add a part: {reason}", self.failed);
+        }
+    }
+}
+
+/// An adoption may be inserted, bypass the normal insert path, or be abandoned. Its report is
+/// shared by clones of the adopted fragment and belongs to this adoption until consumed.
+#[derive(Clone, Debug, Default)]
+struct DeferredBoxAlloc(Option<Arc<DeferredBoxAllocWarning>>);
+
+#[derive(Debug)]
+struct DeferredBoxAllocWarning(std::sync::Mutex<BoxAllocFailures>);
+
+impl Drop for DeferredBoxAllocWarning {
+    fn drop(&mut self) {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).warn();
+    }
+}
+
+impl DeferredBoxAlloc {
+    fn new(failures: BoxAllocFailures) -> Self {
+        Self((failures.failed > 0).then(|| Arc::new(DeferredBoxAllocWarning(std::sync::Mutex::new(failures)))))
+    }
+
+    fn take(&self) -> BoxAllocFailures {
+        match &self.0 {
+            Some(warning) => std::mem::take(&mut *warning.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+            None => BoxAllocFailures::default(),
+        }
+    }
+}
+
+// A diagnostic does not change fragment contents.
+impl PartialEq for DeferredBoxAlloc {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What a paste may still spend on text box stories.
 struct BoxBudget {
     stories: usize,
@@ -254,6 +347,7 @@ struct BoxBudget {
     costs: BTreeMap<u32, usize>,
     /// Boxes left without a story because the paste's budget couldn't hold theirs.
     skipped: usize,
+    alloc: BoxAllocFailures,
     /// A box the fragment has no story for may show this document's story of that id (a
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
@@ -262,7 +356,15 @@ struct BoxBudget {
 
 impl BoxBudget {
     fn new() -> BoxBudget {
-        BoxBudget { stories: MAX_PASTED_BOXES, bytes: MAX_PASTED_BOX_BYTES, active: Vec::new(), costs: BTreeMap::new(), skipped: 0, local: true }
+        BoxBudget {
+            stories: MAX_PASTED_BOXES,
+            bytes: MAX_PASTED_BOX_BYTES,
+            active: Vec::new(),
+            costs: BTreeMap::new(),
+            skipped: 0,
+            alloc: BoxAllocFailures::default(),
+            local: true,
+        }
     }
 }
 
@@ -478,6 +580,8 @@ impl Relink<'_> {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
                             self.shift_change(&mut cell.props.fmt_change);
+                            let merge = cell.props.merge_change.take();
+                            cell.props.merge_change = merge.and_then(|m| Some(crate::props::CellMergeChange { rev: self.rev_id(m.rev)?, ..m }));
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
@@ -1119,12 +1223,41 @@ impl Document {
 
     /// Copy `a..b` into a fragment (with copies of the text boxes in it).
     pub fn copy_range(&self, a: &Pos, b: &Pos) -> Fragment {
-        let mut blocks = self.copy_blocks(a, b);
+        self.copy_range_with_endpoint_policy(a, b, false)
+    }
+
+    /// Copy `a..b`, keeping a real empty last paragraph when the range ends at its offset 0.
+    /// `nav.copy` needs this: an empty numbered heading is selected even though its only
+    /// position is 0, while ordinary Select Paragraph ends at the *next* paragraph's start.
+    pub fn copy_range_keeping_endpoint(&self, a: &Pos, b: &Pos) -> Fragment {
+        self.copy_range_with_endpoint_policy(a, b, true)
+    }
+
+    fn copy_range_with_endpoint_policy(&self, a: &Pos, b: &Pos, keep_endpoint: bool) -> Fragment {
+        // `copy_blocks` orders the ends itself; the flags below must use the same order or a
+        // backwards selection (7..0) copies the same blocks but reports different boundaries.
+        let (a, b) = order(a, b);
+        let mut blocks = self.copy_blocks(&a, &b);
+        // Select Paragraph ends at offset 0 of the next paragraph. That next paragraph isn't
+        // part of the copy, but its start means the previous paragraph's mark was included.
+        // Keep the empty endpoint block here: ordinary inline paste needs it to restore that
+        // paragraph break. Structural heading paste drops it inside `insert_heading_fragment`.
+        let ends_at_next_start = b.off == 0 && a.path != b.path;
         // Half a content control (one marker without the other) isn't copied.
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        // `off == len` is the end of the text. It only carries the paragraph mark when the copy
+        // started at the paragraph's beginning; a mid-paragraph selection ("Beta" from
+        // "Alpha Beta") ends there too but must stay inline when pasted. Ending at the start of
+        // a later paragraph (Select Paragraph) also includes the earlier paragraph's mark.
+        let ends_at_paragraph_mark =
+            self.para(b.story, &b.path).is_some_and(|p| b.off >= p.len() || ends_at_next_start);
+        let includes_paragraph_boundary =
+            ends_at_paragraph_mark && (a.path != b.path || (a.off == 0 && a.path == b.path));
+        Fragment::new(blocks, parts, media)
+            .with_paragraph_boundary(includes_paragraph_boundary)
+            .with_trailing_endpoint_placeholder(ends_at_next_start && !keep_endpoint)
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.
@@ -1147,7 +1280,7 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// The table whose whole text `a..b` covers when the range runs across its cells: from the
@@ -1190,7 +1323,7 @@ impl Document {
         let blocks: Vec<Block> = self.body.iter().map(|b| (**b).clone()).collect();
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// Another document's body as a fragment of this one, to insert: the media, lists, styles,
@@ -1205,12 +1338,26 @@ impl Document {
     /// `w:matchSrc`): a style whose id we already have comes along under a new id, and its
     /// document defaults go into its base styles, which its unstyled paragraphs then use.
     pub fn adopt_with(&mut self, src: Document, keep_styles: bool) -> Fragment {
-        self.adopt_in(src, keep_styles, &mut 0)
+        self.adopt_with_allocator(src, keep_styles, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_with_allocator<F>(&mut self, src: Document, keep_styles: bool, add_part: &mut F) -> Fragment
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        let mut budget = BoxBudget::new();
+        let mut frag = self.adopt_in_with(src, keep_styles, &mut 0, &mut budget, add_part);
+        // Only the report goes with the fragment. Its body still gets its own copy budget.
+        frag.box_alloc = DeferredBoxAlloc::new(budget.alloc);
+        frag
     }
 
     /// [`Self::adopt_with`], its permission range ids from at least `perms` on (and past ours);
     /// `perms` moves past them.
-    fn adopt_in(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32) -> Fragment {
+    fn adopt_in_with<F>(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32, budget: &mut BoxBudget, add_part: &mut F) -> Fragment
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut renamed = BTreeMap::new();
         let mut default_style = None;
         if keep_styles {
@@ -1340,12 +1487,11 @@ impl Document {
             part.blocks.iter_mut().for_each(|b| link.block(Arc::make_mut(b)));
         }
         // A note's or comment's text boxes get stories here now; the body's go with the fragment.
-        let mut budget = BoxBudget::new();
         for (old, new) in &notes {
             let Some(part) = src.parts.get(old) else { continue };
             let mut blocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
             blocks.iter_mut().for_each(|b| link.block(b));
-            self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+            self.adopt_text_boxes_with(&mut blocks, &parts, 0, budget, add_part);
             if let Some(p) = self.parts.get_mut(new) {
                 p.blocks = blocks.into_iter().map(Arc::new).collect();
             }
@@ -1359,7 +1505,7 @@ impl Document {
         }
         let mut blocks: Vec<Block> = src.body.iter().map(|b| (**b).clone()).collect();
         blocks.iter_mut().for_each(|b| link.block(b));
-        Fragment { blocks, parts, media: self.media.clone() }
+        Fragment::new(blocks, parts, self.media.clone())
     }
 
     /// [`Self::adopt_with`] as blocks to place in a story directly (a reader building one): its
@@ -1367,9 +1513,17 @@ impl Document {
     /// id the reader hasn't given out (ranges it holds aren't in this document yet); it moves past
     /// the adopted ones.
     pub fn adopt_blocks(&mut self, src: Document, keep_styles: bool, perms: &mut u32) -> Vec<Block> {
-        let Fragment { mut blocks, parts, .. } = self.adopt_in(src, keep_styles, perms);
+        self.adopt_blocks_with(src, keep_styles, perms, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_blocks_with<F>(&mut self, src: Document, keep_styles: bool, perms: &mut u32, add_part: &mut F) -> Vec<Block>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut budget, add_part);
+        self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
+        budget.alloc.warn();
         blocks
     }
 
@@ -1577,7 +1731,15 @@ impl Document {
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a
     /// fragment without them, from this document's text box of that id). A box whose story can't
     /// be found keeps no story rather than showing an unrelated one.
+    #[cfg(test)]
     fn adopt_text_boxes(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) {
+        self.adopt_text_boxes_with(blocks, parts, depth, budget, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks));
+    }
+
+    fn adopt_text_boxes_with<F>(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget, add_part: &mut F)
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut any = false;
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| any |= box_ids(p).next().is_some());
@@ -1591,7 +1753,7 @@ impl Document {
                 for o in p.objects.iter_mut() {
                     for story in o.text_box_slots() {
                         if let Some(old) = *story {
-                            *story = self.adopt_text_box(old, parts, depth, budget);
+                            *story = self.adopt_text_box(old, parts, depth, budget, add_part);
                             changed = true;
                         }
                     }
@@ -1607,7 +1769,10 @@ impl Document {
     /// text boxes are shared with the source (copy-on-write), the others copied. A box showing a
     /// story it is inside, or whose story the paste's budget can't hold, gets none (CWE-400);
     /// only that box: a later box with a smaller story is still copied while the budget lasts.
-    fn adopt_text_box(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) -> Option<u32> {
+    fn adopt_text_box<F>(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget, add_part: &mut F) -> Option<u32>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         if depth >= MAX_BOX_DEPTH || budget.active.contains(&old) {
             return None;
         }
@@ -1642,14 +1807,23 @@ impl Document {
             each_para(&b, 0, &mut |p| boxes |= box_ids(p).next().is_some());
             if boxes {
                 let mut copy = (*b).clone();
-                self.adopt_text_boxes(std::slice::from_mut(&mut copy), parts, depth + 1, budget);
+                self.adopt_text_boxes_with(std::slice::from_mut(&mut copy), parts, depth + 1, budget, add_part);
                 blocks.push(Arc::new(copy));
             } else {
                 blocks.push(b);
             }
         }
         budget.active.pop();
-        let id = self.try_add_part(PartKind::TextBox, blocks).ok()?;
+        let id = match add_part(self, blocks) {
+            Ok(id) => id,
+            Err(e) => {
+                budget.alloc.failed = budget.alloc.failed.saturating_add(1);
+                if budget.alloc.error.is_none() {
+                    budget.alloc.error = Some(e.to_string());
+                }
+                return None;
+            }
+        };
         if let Some(p) = self.parts.get_mut(&id) {
             p.body = body;
         }
@@ -1679,6 +1853,13 @@ impl Document {
     /// fragment's parts (as a paste does), to place them in this document; a box the fragment
     /// has no story for keeps none.
     pub fn adopt_fragment(&mut self, frag: &Fragment) -> Vec<Block> {
+        self.adopt_fragment_with(frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_fragment_with<F>(&mut self, frag: &Fragment, add_part: &mut F) -> Vec<Block>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         let mut blocks = frag.blocks.clone();
         let mut remapped_parts;
@@ -1690,18 +1871,48 @@ impl Document {
             &remapped_parts
         };
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
-        self.adopt_text_boxes(&mut blocks, parts, 0, &mut budget);
+        budget.alloc.merge(frag.box_alloc.take());
+        self.adopt_text_boxes_with(&mut blocks, parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             log::warn!(
                 "{} text boxes are left empty; their stories are past what one copy brings ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
                 budget.skipped
             );
         }
+        budget.alloc.warn();
         blocks
     }
 
     /// Insert a fragment at `pos`; returns the position after the pasted content.
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
+        self.insert_fragment_with(pos, frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// Insert a fragment and, for a structural heading paste under Track Changes, report the
+    /// block range whose paragraph marks are newly inserted. The ordinary `insert_fragment`
+    /// callers keep their existing API; the paste command uses these bounds so a paste at the
+    /// start or end of a paragraph does not leave the new break untracked or mark the original
+    /// paragraph by mistake.
+    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>)> {
+        let structural = frag.includes_paragraph_boundary && fragment_has_heading(self, &frag.blocks);
+        let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
+        let at_start = pos.off == 0;
+        let at_end = pos.off >= target_len;
+        let end = self.insert_fragment(pos, frag)?;
+        let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
+            let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
+            let to = if at_start || at_end { end.path.last() + 1 } else { end.path.last() };
+            (from <= to).then_some((from, to))
+        } else {
+            None
+        };
+        Ok((end, breaks))
+    }
+
+    fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
@@ -1710,6 +1921,7 @@ impl Document {
             fit_tables(b, room, &mut blocks);
         }
         if blocks.is_empty() {
+            frag.box_alloc.take().warn();
             return Ok(pos.clone());
         }
         let Some(dest_para) = self.para_at(pos) else {
@@ -1722,7 +1934,8 @@ impl Document {
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        budget.alloc.merge(frag.box_alloc.take());
+        self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(
@@ -1730,6 +1943,14 @@ impl Document {
                 budget.skipped
             );
         }
+        // A heading is a structural boundary: pasting it into another paragraph must not adopt
+        // that paragraph's style. Keep heading-bearing fragments as whole paragraphs, splitting
+        // the destination in the middle so both halves keep their own style (#1199). Ordinary
+        // inline text, pictures and text boxes keep the existing merge behaviour.
+        if frag.includes_paragraph_boundary && fragment_has_heading(self, &blocks) {
+            return self.insert_heading_fragment(pos, blocks, frag.trailing_endpoint_is_placeholder);
+        }
+        budget.alloc.warn();
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()
@@ -1815,6 +2036,83 @@ impl Document {
         }
     }
 
+    /// Insert a heading-bearing fragment as standalone blocks. At a paragraph boundary they go
+    /// before or after the destination; in the middle the destination is split and the blocks go
+    /// between its two halves. Each half keeps the destination's paragraph style; each pasted
+    /// block keeps the source style and outline level.
+    fn insert_heading_fragment(&mut self, pos: &Pos, mut blocks: Vec<Block>, drop_trailing_placeholder: bool) -> Result<Pos> {
+        // When the copied range ended at the *next* paragraph's start, `copy_blocks` leaves an
+        // empty endpoint block. The paragraph mark is carried by `includes_paragraph_boundary`;
+        // inserting that empty block here would add a paragraph the user did not select. A real
+        // empty heading copied by `nav.copy` also ends at offset 0, but is flagged as selected and
+        // must survive the paste.
+        if drop_trailing_placeholder
+            && blocks.len() > 1
+            && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty())
+        {
+            blocks.pop();
+        }
+        let story = pos.story;
+        let target_len = self.para(story, &pos.path).map_or(0, Paragraph::len);
+        let at_start = pos.off == 0;
+        let at_end = pos.off >= target_len;
+        let split_middle = !at_start && !at_end;
+        let mut idx = if at_start {
+            pos.path.last()
+        } else if at_end {
+            pos.path.last() + 1
+        } else {
+            self.split_paragraph(pos)?;
+            pos.path.last() + 1
+        };
+        let mut last_was_table = false;
+        for block in blocks {
+            let path = pos.path.with_last(idx);
+            last_was_table = matches!(block, Block::Table(_));
+            self.insert_block(story, &path, block)?;
+            idx += 1;
+        }
+        // Splitting the destination makes two breaks: before the pasted blocks and after them.
+        // The destination's own mark belongs to the right half, past the pasted blocks. Move it
+        // there (the left half takes the fresh mark the split made) so the inserted-break marks
+        // cover exactly the two new breaks, leaving the original mark untracked: Reject All then
+        // restores the destination as the single paragraph it was.
+        if split_middle && self.settings.track_changes {
+            let original = self.para(story, &pos.path).map(|p| p.mark.clone());
+            if let Some(original) = original {
+                let tail = pos.path.with_last(idx);
+                let fresh = if let Ok(tail_para) = self.para_mut(story, &tail) {
+                    let fresh = std::mem::replace(&mut tail_para.mark, original);
+                    tail_para.touch();
+                    Some(fresh)
+                } else {
+                    None
+                };
+                if let (Some(fresh), Ok(first)) = (fresh, self.para_mut(story, &pos.path)) {
+                    first.mark = fresh;
+                    first.touch();
+                }
+            }
+        }
+        // A table is not a caret position. A structural paste ending in a table returns the
+        // start of the paragraph after it, the same as the ordinary multi-block paste.
+        if last_was_table {
+            let after = pos.path.with_last(idx);
+            if self.para(story, &after).is_none() {
+                self.insert_block(story, &after, Block::Para(Paragraph::new()))?;
+            }
+            Ok(Pos { story, path: after, off: 0 })
+        } else if split_middle && self.settings.track_changes {
+            // End at the right half so the caller's inserted-break marking stops before its
+            // original mark; its start is the caret just after the pasted paragraph.
+            Ok(Pos { story, path: pos.path.with_last(idx), off: 0 })
+        } else {
+            let path = pos.path.with_last(idx.saturating_sub(1));
+            let off = self.para(story, &path).map_or(0, Paragraph::len);
+            Ok(Pos { story, path, off })
+        }
+    }
+
     /// Replace every block of a story.
     pub fn set_story(&mut self, story: crate::StoryRef, blocks: Blocks) -> Result<()> {
         let s = self.story_mut(story)?;
@@ -1831,6 +2129,28 @@ fn table_style_para(doc: &Document, pos: &Pos) -> Option<ParaProps> {
     let (tp, _, _) = pos.path.cell()?;
     let id = doc.table(pos.story, &tp)?.props.style.as_deref()?;
     Some(doc.styles.table_style(id)?.para.clone())
+}
+
+/// Whether a copied fragment carries a heading paragraph. Only these pastes need structural
+/// insertion; keeping this narrow preserves Word's ordinary inline paste for text and objects.
+fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
+    let mut found = false;
+    for b in blocks {
+        each_para(b, 0, &mut |p| {
+            if found {
+                return;
+            }
+            let resolved = doc.styles.resolve_para(&p.props);
+            let style = resolved.style.to_ascii_lowercase();
+            if !style.starts_with("toc") && resolved.outline_level.is_some_and(|l| l < 9) {
+                found = true;
+            }
+        });
+        if found {
+            break;
+        }
+    }
+    found
 }
 
 /// Take the drop cap (and its options) off a paragraph's properties.
