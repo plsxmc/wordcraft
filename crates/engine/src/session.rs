@@ -35,6 +35,11 @@ use crate::doc_state;
 pub struct HeadingApplied {
     pub(crate) map_sig: String,
     pub(crate) paths: BTreeSet<Path>,
+    /// Paragraph text at write time, a stable identity alongside `paths`: inserting a paragraph
+    /// above a written one shifts its path, but Apply only changes style (never text), so the
+    /// text still identifies Repeat's own product (#10126 full-review finding 4898989714).
+    /// Editing the paragraph's text drops the match.
+    pub(crate) para_texts: BTreeSet<String>,
 }
 /// Shared, immutable heading provenance: a `Path` owns a vector, so a map of thousands of written
 /// paragraphs would otherwise be cloned into every undo step after one apply.

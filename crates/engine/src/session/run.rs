@@ -374,11 +374,16 @@ impl Session {
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
-        // A password never lands in a recorded macro or Repeat.
+        // A password never lands in a recorded macro or Repeat. Neither does a preview stamp:
+        // `expectedDocId`/`expectedRev` guard only the original dialog submission; replaying a
+        // stamped Apply through Repeat or a recorded macro must not resubmit the stale revision
+        // and get rejected (#10126 full-review finding 4899313756).
         let kept = || {
             let mut p = params.clone();
             if let Some(m) = p.as_object_mut() {
                 m.remove("password");
+                m.remove("expectedDocId");
+                m.remove("expectedRev");
             }
             p
         };

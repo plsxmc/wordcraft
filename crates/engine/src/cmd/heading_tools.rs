@@ -357,7 +357,12 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
                 return None;
             }
             let level = segments.min(9);
-            return make(j, Some(level), 4 + level, true);
+            // The measurement guard (en dash / ± range) only makes sense for a two-component
+            // decimal such as `1.25 – 1.50 mm`. A 3+ component form like `1.2.3 – 2026 Results`
+            // is a section number, not a measurement centre; applying the guard there would
+            // reject a valid heading and lose its preview vote (#10126 full-review finding
+            // 4899241040).
+            return make(j, Some(level), 4 + level, segments == 2);
         }
         if segments == 1 && j < chars.len() {
             let sep = chars[j];
@@ -780,7 +785,7 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         if use_map
             && s.replaying
             && s.heading_applied.get(&s.document_id()).is_some_and(|h| {
-                h.map_sig == sig && h.paths.contains(&path)
+                h.map_sig == sig && (h.paths.contains(&path) || h.para_texts.contains(&p.text))
             })
         {
             continue;
@@ -838,6 +843,16 @@ fn set_style(s: &mut Session, path: &Path, id: &str) {
         p.props.numbering = None;
     }
     p.touch();
+}
+
+/// Record a paragraph an apply wrote, both by path and by its text. Apply only changes style,
+/// never text, so the text stays a stable identity when a later insertion shifts the path;
+/// editing the text drops the match (#10126 full-review finding 4898989714).
+fn record_written(s: &Session, path: &Path, written: &mut BTreeSet<Path>, texts: &mut BTreeSet<String>) {
+    written.insert(path.clone());
+    if let Some(p) = s.doc.para(StoryRef::Body, path) {
+        texts.insert(p.text.clone());
+    }
 }
 
 /// Parse the target chosen in the preview dialog: `keep`, `body`, or `h1`..`h9`.
@@ -1138,17 +1153,21 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     // numbers must not inherit it. Undo/Redo clears the record because those writes were
     // restored away (#10126 round-6 review, findings 4897064563 / 4897064570).
     let doc = s.document_id();
-    let applied_paths: BTreeSet<Path> = if s.replaying {
+    let (applied_paths, applied_texts): (BTreeSet<Path>, BTreeSet<String>) = if s.replaying {
         s.heading_applied.get(&doc)
             .filter(|h| h.map_sig == sig)
-            .map(|h| h.paths.clone())
+            .map(|h| (h.paths.clone(), h.para_texts.clone()))
             .unwrap_or_default()
-    } else { BTreeSet::new() };
+    } else { (BTreeSet::new(), BTreeSet::new()) };
     // Paths this call actually writes, recorded for a later repeat. A replay starts from the
     // recorded set so a no-op replay cannot clear it (a second Repeat would otherwise re-infer
     // the paragraph and replace the approved target). A fresh application starts empty and
     // captures every heading and body write (#10126 round-6, findings 4897064567 / 4897075174).
     let mut written: BTreeSet<Path> = applied_paths.clone();
+    // Paragraph text is recorded alongside paths: inserting a paragraph above a written one
+    // shifts its path but not its text, so a later Repeat still recognises its own product
+    // (#10126 full-review finding 4898989714).
+    let mut written_texts: BTreeSet<String> = applied_texts.clone();
 
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
@@ -1158,6 +1177,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
             continue;
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        let para_text = p.text.clone();
         let heading = is_heading(s, p);
         let prefix = live_prefix(p).map(|(prefix, _, _)| prefix);
 
@@ -1168,9 +1188,10 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
             // would otherwise re-promote the Heading1 that a prior `Normal -> h1` just wrote,
             // with no new mapping choice (#10126 full-review finding 4898989703). Key on the
             // recorded paragraph, not on a style-id heuristic (a `Heading1 -> body` product is
-            // Normal). A fresh Apply has an empty `applied_paths`, so an existing Heading1 still
-            // goes through its explicit row.
-            if applied_paths.contains(&path) {
+            // Normal). Match its text too: an inserted paragraph shifts the path but Apply
+            // never changes text (#10126 full-review finding 4898989714). A fresh Apply has
+            // empty records, so an existing Heading1 still goes through its explicit row.
+            if applied_paths.contains(&path) || applied_texts.contains(&para_text) {
                 unchanged += 1;
                 continue;
             }
@@ -1199,7 +1220,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                         unchanged += 1;
                     } else {
                         set_style(s, &path, body_ref);
-                        written.insert(path.clone());
+                        record_written(s, &path, &mut written, &mut written_texts);
                         set_body += 1;
                     }
                     continue;
@@ -1213,7 +1234,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                         unchanged += 1;
                     } else {
                         set_style(s, &path, &style_id);
-                        written.insert(path.clone());
+                        record_written(s, &path, &mut written, &mut written_texts);
                         if heading { releveled += 1 } else { new_headings += 1 }
                         // `forms` counts edits in the prefix path too; bump only on a real write
                         // so an already-correct heading is consistent in both paths (#10126 review).
@@ -1243,7 +1264,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
             } else {
                 let form = prefix.map(|x| x.form);
                 set_style(s, &path, &id);
-                written.insert(path.clone());
+                record_written(s, &path, &mut written, &mut written_texts);
                 if heading { releveled += 1 } else { new_headings += 1 }
                 if let Some(form) = form {
                     bump(&mut forms, form);
@@ -1265,7 +1286,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     // the next apply replaces it (#10126 review, finding 4897526043).
     s.heading_applied.insert(
         doc,
-        std::sync::Arc::new(crate::session::HeadingApplied { map_sig: sig, paths: written }),
+        std::sync::Arc::new(crate::session::HeadingApplied { map_sig: sig, paths: written, para_texts: written_texts }),
     );
     s.status = format!("Heading styles applied: {new_headings} new, {releveled} releveled, {set_body} body");
     Ok(json!({
@@ -1556,6 +1577,9 @@ mod tests {
         assert!(parse_prefix("1.25—1.50 mm").is_none(), "em dash range keeps the central value");
         assert!(parse_prefix("1.25 Scope").is_some(), "a real title after the number still works");
         assert!(parse_prefix("1.25 – Results").is_some(), "an en dash without a numeric value still starts a titled section");
+        // A 3+ component section number is not a measurement centre: the en-dash guard must not
+        // reject it (#10126 full-review finding 4899241040).
+        assert!(parse_prefix("1.2.3 – 2026 Results").is_some(), "a multi-component section number keeps its prefix");
         // ASCII `+/-` is the same uncertainty expression as `±` and must keep the central value
         // from being stripped by cleanup (#10126 round-4 review, finding 4896963611).
         assert!(parse_prefix("1.25 +/- .03 mm tolerance").is_none(), "ASCII +/- uncertainty is not a heading number");
@@ -1909,6 +1933,35 @@ mod tests {
         s3.activate(other).unwrap();
         let err = s3.run("tools.applyHeadingStyles", &stamp2).unwrap_err().to_string();
         assert!(err.contains("document changed since the preview"), "{err}");
+    }
+
+    #[test]
+    fn a_stamped_apply_can_be_repeated_and_recorded() {
+        // The preview stamp guards only the dialog submission. Repeat and macro playback reuse
+        // saved params; keeping the stale `expectedRev` there would reject the replay before the
+        // provenance guard can preserve the approved mapping (#10126 full-review finding
+        // 4899313756).
+        let mut s = session("Body text");
+        let preview = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let stamped = json!({
+            "map": [{"styleId": "Normal", "target": "h1"}],
+            "expectedDocId": preview["docId"].as_u64().unwrap(),
+            "expectedRev": preview["docRev"].as_u64().unwrap()
+        });
+        s.run("tools.recordMacro", &json!({"name": "stamped"})).unwrap();
+        s.run("tools.applyHeadingStyles", &stamped).unwrap();
+        assert_eq!(style(&s, 0), "Heading1");
+        s.run("tools.recordMacro", &json!({})).unwrap();
+
+        // The saved Repeat params must not carry the stamp, or Repeat is rejected after the
+        // apply advanced the revision.
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "Repeat of a stamped Apply must still work");
+
+        // The recorded macro must not carry the stamp either: on playback the revision differs.
+        s.run("document.setText", &json!({"text": "Body text"})).unwrap();
+        s.run("tools.macros", &json!({"run": "stamped"})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "recorded-macro playback must not replay a stale stamp");
     }
 
     #[test]
@@ -2369,6 +2422,31 @@ mod tests {
         assert_eq!(style(&s, 0), "Heading1", "the first row writes Heading1");
         s.run("edit.repeat", &json!({})).unwrap();
         assert_eq!(style(&s, 0), "Heading1", "repeat must not apply the second row to its own product");
+    }
+
+    #[test]
+    fn repeat_recognises_its_product_after_a_paragraph_is_inserted_above_it() {
+        // Repeat must not identify a written paragraph by path alone: inserting a paragraph
+        // above it shifts the path while leaving its `rev` intact, so the old path would point at
+        // the new paragraph and Repeat would skip the wrong one. Match the stable `rev` too
+        // (#10126 full-review finding 4898989714).
+        let mut s = session("1.1 Scope\n1.1 Second");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        let map = json!({"map": [{"styleId": "Heading1", "target": "body"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "the Heading1 became the Body target");
+        assert!(s.heading_applied.get(&s.document_id()).unwrap().para_texts.contains("1.1 Scope"),
+                "the written paragraph's text was recorded as its identity");
+
+        // Insert a new paragraph at the head: the written one moves from path [0] to [1] but
+        // keeps its text. A path-only guard would now point at the wrong paragraph.
+        s.doc.split_paragraph(&Pos::body(0, 0)).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().text = "New paragraph".into();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().text, "1.1 Scope",
+                   "the written paragraph kept its text across the shift");
+
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 1), "Normal", "Repeat still skips its own product at the shifted path");
     }
 
     #[test]
