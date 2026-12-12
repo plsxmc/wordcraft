@@ -785,7 +785,7 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         if use_map
             && s.replaying
             && s.heading_applied.get(&s.document_id()).is_some_and(|h| {
-                h.map_sig == sig && (h.paths.contains(&path) || h.para_texts.contains(&p.text))
+                h.map_sig == sig && text_identity_matches(s, h, &path, &p.text)
             })
         {
             continue;
@@ -853,6 +853,24 @@ fn record_written(s: &Session, path: &Path, written: &mut BTreeSet<Path>, texts:
     if let Some(p) = s.doc.para(StoryRef::Body, path) {
         texts.insert(p.text.clone());
     }
+}
+
+/// A recorded text identifies its own paragraph only while that text is unique in the document.
+/// Equal text on two different paragraphs is not paragraph identity: a map can write one `Scope`
+/// while another stays untouched, and a later Repeat must not skip the second just because the
+/// first's text matched (#10126 full-review finding 4899367157). When the text is unique, an
+/// insertion that shifts the path still recognises the written paragraph by its text.
+fn text_identity_matches(s: &Session, h: &crate::session::HeadingApplied, path: &Path, text: &str) -> bool {
+    if h.paths.contains(path) {
+        return true;
+    }
+    if !h.para_texts.contains(text) {
+        return false;
+    }
+    s.doc.para_paths(StoryRef::Body).into_iter()
+        .filter_map(|p| s.doc.para(StoryRef::Body, &p))
+        .filter(|p| p.text == text)
+        .count() == 1
 }
 
 /// Parse the target chosen in the preview dialog: `keep`, `body`, or `h1`..`h9`.
@@ -1191,7 +1209,13 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
             // Normal). Match its text too: an inserted paragraph shifts the path but Apply
             // never changes text (#10126 full-review finding 4898989714). A fresh Apply has
             // empty records, so an existing Heading1 still goes through its explicit row.
-            if applied_paths.contains(&path) || applied_texts.contains(&para_text) {
+            // Recognise a written paragraph by path, or by text only while that text is unique:
+            // two distinct paragraphs with equal text must not shield each other from a later
+            // Repeat (#10126 full-review finding 4899367157).
+            let replay_own = s.replaying && s.heading_applied.get(&s.document_id()).is_some_and(|h| {
+                h.map_sig == sig && text_identity_matches(s, h, &path, &para_text)
+            });
+            if applied_paths.contains(&path) || replay_own {
                 unchanged += 1;
                 continue;
             }
@@ -1933,6 +1957,80 @@ mod tests {
         s3.activate(other).unwrap();
         let err = s3.run("tools.applyHeadingStyles", &stamp2).unwrap_err().to_string();
         assert!(err.contains("document changed since the preview"), "{err}");
+    }
+
+    #[test]
+    fn repeat_does_not_shield_an_equal_text_paragraph_that_was_never_written() {
+        // Two different paragraphs share the text `Scope`. A map writes only the Normal one;
+        // the Heading2 one is kept. If that kept paragraph later becomes Normal, Repeat must still
+        // process it - equal text is not paragraph identity (#10126 finding 4899367157).
+        let map = json!([
+            {"styleId": "Normal", "target": "h1"},
+            {"styleId": "Heading2", "target": "keep"}
+        ]);
+        let mut a = session("Scope\nScope");
+        let a_id = a.document_id();
+        a.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading2".into());
+        assert_eq!(style(&a, 0), "Normal");
+        assert_eq!(style(&a, 1), "Heading2");
+        a.run("tools.applyHeadingStyles", &json!({"map": map.clone()})).unwrap();
+        assert_eq!(style(&a, 0), "Heading1", "the Normal Scope is written");
+        assert_eq!(style(&a, 1), "Heading2", "the Heading2 Scope is kept");
+
+        // Apply the same map in a different document of the same session (so the provenance now
+        // belongs to B), then change A's second paragraph to Normal and return to A for a Repeat.
+        let b_id = a.add_document(Document::from_text("Scope"));
+        a.activate(b_id).unwrap();
+        a.run("tools.applyHeadingStyles", &json!({"map": map.clone()})).unwrap();
+        // Back to A: its second paragraph is now Normal but shares the written paragraph's text.
+        a.activate(a_id).unwrap();
+        a.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Normal".into());
+        assert_eq!(style(&a, 1), "Normal");
+        a.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&a, 1), "Heading1",
+            "the second equal-text paragraph must be processed, not shielded by the first's text");
+    }
+
+    #[test]
+    fn a_rejected_stamped_apply_is_not_recorded_for_repeat_or_macro() {
+        // A stale-stamp Apply is refused, so it never changed the document. It must not stay in
+        // the Repeat slot or a recording macro either, or replay would apply a map the user only
+        // submitted against a document version that no longer exists (#10126 finding 4899367162).
+        let map = json!([{"styleId": "Normal", "target": "h1"}]);
+        let mut s = session("1.1 Scope");
+        let preview = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let stamp = json!({
+            "map": map.clone(),
+            "expectedDocId": preview["docId"].as_u64().unwrap(),
+            "expectedRev": preview["docRev"].as_u64().unwrap()
+        });
+        // Invalidate the stamp first. That edit is itself a valid command and becomes Repeat.
+        s.run("para.heading2", &json!({})).unwrap();
+        s.run("para.normal", &json!({})).unwrap();
+        let good = s.last_command.clone();
+        s.run("tools.recordMacro", &json!({"name": "reject"})).unwrap();
+        let steps_after_start = s.recording.as_ref().unwrap().1.len();
+
+        // Submit the now-stale Apply: it is rejected.
+        s.run("tools.applyHeadingStyles", &stamp).unwrap_err();
+
+        // The rejected Apply must not have replaced the good Repeat command...
+        assert_eq!(s.last_command, good, "a rejected Apply must not become the Repeat target");
+        // ...nor been appended to the active macro recording.
+        assert_eq!(s.recording.as_ref().unwrap().1.len(), steps_after_start,
+            "a rejected Apply must not be appended to a recording macro");
+        s.run("tools.recordMacro", &json!({})).unwrap();
+
+        // A successful Apply is still recorded (the guard does not block valid submissions).
+        let preview2 = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let good_stamp = json!({
+            "map": map,
+            "expectedDocId": preview2["docId"].as_u64().unwrap(),
+            "expectedRev": preview2["docRev"].as_u64().unwrap()
+        });
+        s.run("tools.applyHeadingStyles", &good_stamp).unwrap();
+        assert!(s.last_command.as_ref().is_some_and(|(id, _)| id == "tools.applyHeadingStyles"),
+            "a successful Apply is still recorded for Repeat");
     }
 
     #[test]

@@ -31,6 +31,14 @@ struct ElsewhereContext {
     move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
+/// The recording state before a command was noted, so a failed command can undo it.
+struct NoteBefore {
+    last_command: Option<(String, Value)>,
+    recorded_steps: usize,
+    /// A stamped Apply rejected for a stale preview must not stay replayable without its stamp.
+    stamped_apply: bool,
+}
+
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
@@ -145,7 +153,10 @@ impl Session {
         let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
-        self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // A command rejected after this point (e.g. a stale Apply stamp) must not stay recorded
+        // for Repeat or a macro: keep the pre-note state so the failure branch can undo it
+        // (#10126 full-review finding 4899367162).
+        let note_before = self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,
@@ -302,6 +313,16 @@ impl Session {
                 sel_before: &sel_before,
             }),
             Err(e) => {
+                // A stamped Apply rejected for a stale preview must not stay recorded: the note
+                // has its stamp stripped, so replay would bypass the very validation that refused
+                // it (#10126 finding 4899367162). A plain Apply stays recorded so Repeat can retry
+                // after the user fixes the cause (round-7 finding 4897182122).
+                if note_before.stamped_apply {
+                    self.last_command = note_before.last_command;
+                    if let Some((_, steps)) = self.recording.as_mut() {
+                        steps.truncate(note_before.recorded_steps);
+                    }
+                }
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
@@ -365,8 +386,16 @@ impl Session {
         result
     }
 
-    /// Macro recording and Repeat: notes the command for both, with no password.
-    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
+    /// Macro recording and Repeat: notes the command for both, with no password. Returns the
+    /// pre-note state so the failure branch can drop the note of a rejected command.
+    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) -> NoteBefore {
+        // Snapshot the recording state before any note is appended (#10126 finding 4899367162).
+        let before = NoteBefore {
+            last_command: self.last_command.clone(),
+            recorded_steps: self.recording.as_ref().map(|(_, s)| s.len()).unwrap_or(0),
+            stamped_apply: id == "tools.applyHeadingStyles"
+                && (params.get("expectedDocId").is_some() || params.get("expectedRev").is_some()),
+        };
         // Macro recording and Repeat.
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
@@ -393,6 +422,7 @@ impl Session {
         if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
             self.last_command = Some((id.to_string(), kept()));
         }
+        before
     }
 
     /// After a command: restores the queue it started with (`before`), then, if it succeeded,
