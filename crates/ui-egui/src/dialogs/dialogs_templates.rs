@@ -456,8 +456,8 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
                     if !reload_failed && other_has(&d.other, &selected) {
                         d.right = selected;
                     }
-                    if !export_failed && !reload_failed && let Some(message) = export_skipped {
-                        d.message = message;
+                    if !export_failed && let Some(message) = export_skipped {
+                        append_export_notice(&mut d.message, &message, reload_failed);
                     }
                 }
                 if export_failed {
@@ -478,6 +478,21 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         }
     }
     Settle::Keep
+}
+
+/// Record a skipped-style notice after `apply_loaded` has set the reload message. The export
+/// already wrote the file, so a failed reload must not hide which styles were omitted; a later
+/// successful load clears the message and cannot recover the report (#10125 finding 4898788531).
+fn append_export_notice(message: &mut String, notice: &str, reload_failed: bool) {
+    if reload_failed {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(notice);
+    } else {
+        message.clear();
+        message.push_str(notice);
+    }
 }
 
 /// A successful copy/export can still skip a style whose name is taken by a different kind.
@@ -531,6 +546,24 @@ mod tests {
         assert_eq!(copy_skipped_message(&report).as_deref(), Some("Not copied: Memo"));
         assert_eq!(copy_skipped_message(&Ok(json!({"skipped": []}))), None, "no notice for a clean copy");
         assert_eq!(copy_skipped_message(&Err("disk full".into())), None, "the error message stays authoritative");
+    }
+
+    #[test]
+    fn a_skipped_export_notice_survives_a_failed_reload() {
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let mut d = OrganizerDialog::new(&mut a, "");
+        // `apply_loaded` owns the failed-reload message; the export notice must be appended.
+        d.apply_loaded("Skip.dotx", Err("cannot read the template".into()));
+        assert_eq!(d.message, "cannot read the template");
+        append_export_notice(&mut d.message, "Not exported: Memo", true);
+        assert!(d.message.contains("cannot read the template"), "the reload error stays authoritative");
+        assert!(d.message.contains("Not exported: Memo"), "the skipped report must not be lost");
+
+        // A successful reload clears both; only the notice remains.
+        d.apply_loaded("Skip.dotx", Ok(vec![]));
+        assert!(d.message.is_empty(), "a clean reload clears the previous failure");
+        append_export_notice(&mut d.message, "Not exported: Memo", false);
+        assert_eq!(d.message, "Not exported: Memo");
     }
 
     #[test]
