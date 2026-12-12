@@ -444,6 +444,11 @@ impl Session {
         let d = self.others.swap_remove(at);
         self.order.retain(|d| *d != id);
         self.forget_recovery_copy(&d);
+        // A permanently removed document's heading-map provenance cannot be replayed: fresh
+        // document ids prevent wrong reuse, but the record would otherwise accumulate for the
+        // lifetime of the session (#10126 full-review finding 4898989743). A document that is
+        // merely parked by `switch_to` keeps its entry.
+        self.heading_applied.remove(&id);
         true
     }
 
@@ -597,6 +602,9 @@ impl Session {
                 self.order = vec![fresh.document_id];
                 self.swap_doc(&mut fresh);
                 self.forget_recovery_copy(&fresh);
+                // Closing the last document discards this one for good; drop its provenance
+                // instead of carrying the record into the fresh blank document's session.
+                self.heading_applied.remove(&id);
             }
         }
         self.stop_reading_elsewhere();

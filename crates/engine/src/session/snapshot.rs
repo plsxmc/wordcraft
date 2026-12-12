@@ -7,6 +7,10 @@ impl Session {
     pub fn set_document(&mut self, doc: Document) {
         self.autocap = None;
         let replaced = self.document_id;
+        // The replaced document is gone for good; `note_body_replaced()` below clears the new
+        // id's entry, so drop the old id's map record here or it leaks for the session's life
+        // (#10126 full-review finding 4898989743).
+        self.heading_applied.remove(&replaced);
         self.md_source = None;
         self.md_file = Default::default();
         self.document_id = next_document_id();

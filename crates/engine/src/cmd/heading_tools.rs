@@ -198,7 +198,11 @@ fn title_after_prefix_spaces(chars: &[char], at: usize, allow_uncertainty: bool)
     // finding 4896963611). Only dotted numeric prefixes can be a measurement's central value:
     // `第一章 - 2026 Results` is a chapter title (#10126 current-head review).
     if allow_uncertainty {
-        let after_sign = if matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '-')) {
+        // En/em dashes are typographic range separators too: `1.25 – 1.50 mm tolerance` must
+        // keep its central value just like `1.25 - 1.50 mm tolerance` (#10126 full-review
+        // finding 4898989692). They are only range signs when a numeric value follows, so
+        // `1.1 – 2026 Results` still reads as a titled section.
+        let after_sign = if matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '\u{2013}' | '\u{2014}' | '-')) {
             at + 1
         } else if matches!(chars.get(at..at + 3), Some(['+', '/', '-'])) {
             at + 3
@@ -769,11 +773,11 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         // still writes through the numbering-prefix path, so preflight must keep its lock check
         // (#10126 round-6 Major, finding 4897064560). The record is stamped with its document id,
         // so switching documents cannot apply A's decision to B's independent paragraphs
-        // (finding 4897064570). Only paragraphs with no explicit row reach this skip: Apply still
-        // processes explicit rows and clears numbering overrides, so their lock checks stay
-        // (#10126 round-3/5 review). Apply and preflight share this one decision.
-        if mapped.is_none()
-            && use_map
+        // (finding 4897064570). Apply now skips recorded paragraphs even under an explicit row
+        // (#10126 full-review finding 4898989703), so preflight must do the same: an explicit
+        // row's lock check must not reject a map Apply will never write through. Apply and
+        // preflight share this one decision.
+        if use_map
             && s.replaying
             && s.heading_applied.get(&s.document_id()).is_some_and(|h| {
                 h.map_sig == sig && h.paths.contains(&path)
@@ -1138,6 +1142,17 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
 
         // In map mode the style's chosen target wins over the paragraph's numbering prefix.
         if use_map {
+            // A paragraph this map's earlier application wrote is its own product. On a replay,
+            // skip it BEFORE dispatching any row, including an explicit one: `Heading1 -> h2`
+            // would otherwise re-promote the Heading1 that a prior `Normal -> h1` just wrote,
+            // with no new mapping choice (#10126 full-review finding 4898989703). Key on the
+            // recorded paragraph, not on a style-id heuristic (a `Heading1 -> body` product is
+            // Normal). A fresh Apply has an empty `applied_paths`, so an existing Heading1 still
+            // goes through its explicit row.
+            if applied_paths.contains(&path) {
+                unchanged += 1;
+                continue;
+            }
             let id = paragraph_style_id(s, p);
             match map.get(&id).copied() {
                 Some(Target::Keep) => {
@@ -1188,18 +1203,10 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                     continue;
                 }
                 None => {
-                    // A paragraph this map's earlier application wrote is its own product: keep the
-                    // target the person approved instead of re-promoting from its numbering prefix.
-                    // Key on the recorded paragraph, not on its style id: a `Heading1 -> body` target
-                    // becomes Normal, which a style-based guard cannot distinguish from an
-                    // independent existing Normal paragraph that still needs prefix inference
-                    // (#10126 round-5 review). On a first call `applied_paths` is empty, so both an
-                    // existing Heading1 and an existing Normal keep their prefix treatment.
-                    if applied_paths.contains(&path) {
-                        unchanged += 1;
-                        continue;
-                    }
                     // A style absent from the submitted map keeps its numbering-prefix treatment.
+                    // Replay provenance was already checked at the top of map mode, so explicit
+                    // rows and inferred prefixes share one guard (#10126 full-review finding
+                    // 4898989703).
                 }
             }
         }
@@ -1522,7 +1529,12 @@ mod tests {
         assert!(parse_prefix("1.25 ± 0.03 mm tolerance").is_none(), "± uncertainty is not a heading number");
         assert!(parse_prefix("1.25±0.03 mm").is_none(), "a tight ± uncertainty is not a heading number");
         assert!(parse_prefix("1.25 − 0.03 mm").is_none(), "a minus uncertainty is not a heading number");
+        // Typographic dashes introduce a numeric range, so `1.25` is the first value of a
+        // measurement and must survive cleanup (#10126 full-review finding 4898989692).
+        assert!(parse_prefix("1.25 – 1.50 mm tolerance").is_none(), "en dash range keeps the central value");
+        assert!(parse_prefix("1.25—1.50 mm").is_none(), "em dash range keeps the central value");
         assert!(parse_prefix("1.25 Scope").is_some(), "a real title after the number still works");
+        assert!(parse_prefix("1.25 – Results").is_some(), "an en dash without a numeric value still starts a titled section");
         // ASCII `+/-` is the same uncertainty expression as `±` and must keep the central value
         // from being stripped by cleanup (#10126 round-4 review, finding 4896963611).
         assert!(parse_prefix("1.25 +/- .03 mm tolerance").is_none(), "ASCII +/- uncertainty is not a heading number");
@@ -2284,6 +2296,23 @@ mod tests {
     }
 
     #[test]
+    fn repeat_does_not_apply_a_second_explicit_row_to_its_own_product() {
+        // A replay must not feed the output of one map row into another row of the same map:
+        // `Normal -> h1` writes Heading1, then Repeat's `Heading1 -> h2` row would promote it
+        // again without any new choice (#10126 full-review finding 4898989703). A fresh Apply
+        // on an existing Heading1 still follows the explicit row.
+        let mut s = session("正文内容");
+        let map = json!({"map": [
+            {"styleId": "Normal", "target": "h1"},
+            {"styleId": "Heading1", "target": "h2"}
+        ]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "the first row writes Heading1");
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "repeat must not apply the second row to its own product");
+    }
+
+    #[test]
     fn undo_invalidates_the_recorded_paragraph() {
         // Undo restores the pre-apply style but the provenance must not survive it: otherwise a
         // Repeat sees a recorded path, skips the paragraph and reports unchanged instead of
@@ -2358,6 +2387,25 @@ mod tests {
 
         s.run("edit.repeat", &json!({})).unwrap();
         assert_eq!(style(&s, 0), "Heading1", "repeat after restore re-applies the map");
+    }
+
+    #[test]
+    fn closing_a_document_releases_its_provenance() {
+        // A save/close cycle drops the document for good; its heading-map record must go with
+        // it, or repeating the workflow accumulates one stale entry per document for the whole
+        // session (#10126 full-review finding 4898989743). Merely parking a document keeps it.
+        let mut s = session("1.1 Scope");
+        let a = s.document_id();
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert!(s.heading_applied.contains_key(&a), "apply recorded A's provenance");
+
+        let b = s.add_document(Document::from_text("1.1 Other"));
+        s.activate(b).unwrap();
+        assert!(s.heading_applied.contains_key(&a), "parking A keeps its provenance");
+
+        s.close_document(a).unwrap();
+        assert!(!s.heading_applied.contains_key(&a), "closing A releases its provenance");
     }
 
     #[test]
@@ -3001,19 +3049,26 @@ mod tests {
         let num = s.run("list.define", &json!({"levels": levels, "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
         {
             let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
-            styles.styles.push(Style {
+            let mut marker = Style {
                 id: "MarkerBody".into(),
                 name: "Marker body".into(),
                 kind: StyleKind::Paragraph,
                 ..Default::default()
-            });
+            };
+            // The level-0 restart belongs to the style, not to a direct NumRef on the marker
+            // paragraph. With a direct NumRef the preview picks `keep` through the
+            // `numbering_needs_clear` path and never exercises inherited list participation,
+            // so the regression would pass even if that comparison were removed (#10126
+            // full-review finding 4898989733).
+            marker.para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+            styles.styles.push(marker);
         }
         for (i, path) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
-            let level = if i == 1 { 0 } else { 1 };
             let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
-            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level });
             if i == 1 {
                 p.props.style = Some("MarkerBody".into());
+            } else {
+                p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 1 });
             }
         }
         let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
