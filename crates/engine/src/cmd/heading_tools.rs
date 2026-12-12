@@ -1039,11 +1039,17 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
             "bodyAvailable": body_available,
         }));
     }
+    // Stamp the preview with the exact document state it inspected. A dialog stays open while
+    // the person can still edit; Apply must reject a submission whose document has changed,
+    // because the rows only cover styles that existed when the preview ran and prefix inference
+    // would otherwise change an unreviewed style (#10126 full-review finding 4898989721).
     Ok(json!({
         "styles": styles,
         "headingLevels": 9,
         "availableHeadingLevels": available_levels,
-        "bodyBlocked": body_blocked
+        "bodyBlocked": body_blocked,
+        "docId": s.document_id(),
+        "docRev": s.rev()
     }))
 }
 
@@ -1055,6 +1061,21 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params(
             "tools.applyHeadingStyles expects a JSON object: wrap rows in `map`".into(),
         ));
+    }
+    // A preview dialog submits the document stamp it inspected. If the document changed while
+    // the dialog was open (an edit, a body replacement, a different document), the rows no
+    // longer describe what Apply would change: a style that appeared after the preview has no
+    // row and would be changed silently by prefix inference. Refuse instead of guessing
+    // (#10126 full-review finding 4898989721). Scripts omit the stamp and keep working.
+    if let Some(expected_id) = v.get("expectedDocId").and_then(Value::as_u64)
+        && expected_id != s.document_id()
+    {
+        return Err(CmdError::Params("the document changed since the preview was opened; reopen the Apply Heading Styles dialog".into()));
+    }
+    if let Some(expected_rev) = v.get("expectedRev").and_then(Value::as_u64)
+        && expected_rev != s.rev()
+    {
+        return Err(CmdError::Params("the document was edited since the preview was opened; reopen the Apply Heading Styles dialog".into()));
     }
     let mut forms = form_counts();
     let mut new_headings = 0u64;
@@ -1850,6 +1871,44 @@ mod tests {
         let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Normal").cloned().expect("Normal row");
         assert_eq!(row["count"], json!(3), "{r}");
         assert_eq!(row["suggested"], json!("keep"), "an unnumbered body paragraph must block the default mapping");
+    }
+
+    #[test]
+    fn apply_rejects_a_stale_preview_stamp() {
+        // A mapping dialog reads the document once when it opens. If an edit lands while it is
+        // open, Apply must refuse instead of changing an unreviewed style through prefix
+        // inference (#10126 full-review finding 4898989721).
+        let map = json!([{"styleId": "Normal", "target": "h1"}]);
+
+        // Matching stamp applies normally.
+        let mut s = session("1.1 Scope");
+        let preview = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let doc_id = preview["docId"].as_u64().unwrap();
+        let rev = preview["docRev"].as_u64().unwrap();
+        let stamped = json!({"map": map.clone(), "expectedDocId": doc_id, "expectedRev": rev});
+        s.run("tools.applyHeadingStyles", &stamped).unwrap();
+        assert_eq!(style(&s, 0), "Heading1");
+
+        // A stale revision is rejected before any write. `para.heading2` edits in place
+        // (bumping rev without replacing the document), isolating the revision check.
+        let mut s2 = session("1.1 Scope");
+        let preview2 = s2.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let stamp2 = json!({
+            "map": map.clone(),
+            "expectedDocId": preview2["docId"].as_u64().unwrap(),
+            "expectedRev": preview2["docRev"].as_u64().unwrap()
+        });
+        s2.run("para.heading2", &json!({})).unwrap();
+        let err = s2.run("tools.applyHeadingStyles", &stamp2).unwrap_err().to_string();
+        assert!(err.contains("edited since the preview"), "{err}");
+        assert_eq!(style(&s2, 0), "Heading2", "the rejected submission left the paragraph as the edit made it");
+
+        // A stamp from a different document is rejected too.
+        let mut s3 = session("1.1 Scope");
+        let other = s3.add_document(Document::from_text("1.1 Other"));
+        s3.activate(other).unwrap();
+        let err = s3.run("tools.applyHeadingStyles", &stamp2).unwrap_err().to_string();
+        assert!(err.contains("document changed since the preview"), "{err}");
     }
 
     #[test]

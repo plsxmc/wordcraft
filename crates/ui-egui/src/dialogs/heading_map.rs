@@ -54,6 +54,11 @@ pub(crate) struct HeadingMapForm {
     pub available_targets: Vec<String>,
     /// Normal supplies an outline level, so `body` would not actually remove the heading role.
     pub body_blocked: bool,
+    /// `(document id, revision)` the preview inspected. Apply rejects a submission if the
+    /// document changed while the dialog was open, so no unreviewed style is changed by prefix
+    /// inference (#10126 full-review finding 4898989721). `None` keeps older/serialized forms
+    /// working with the engine's unstamped path.
+    pub doc_stamp: Option<(u64, u64)>,
 }
 
 /// Build the picker choices from the levels preview proved usable. The engine still rejects an
@@ -199,7 +204,12 @@ impl WordForm for HeadingMapForm {
 
     fn commands(&self) -> Vec<(String, Value)> {
         let map: Vec<Value> = self.rows.iter().map(|r| json!({"styleId": r.id, "target": r.target})).collect();
-        vec![("tools.applyHeadingStyles".to_owned(), json!({"confirmed": true, "map": map}))]
+        let mut params = json!({"confirmed": true, "map": map});
+        if let Some((doc_id, rev)) = self.doc_stamp {
+            params["expectedDocId"] = json!(doc_id);
+            params["expectedRev"] = json!(rev);
+        }
+        vec![("tools.applyHeadingStyles".to_owned(), params)]
     }
 
     fn check(&self, _app: &WordApp) -> Result<(), Label> {
@@ -275,7 +285,10 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
     fill_row_labels(&mut rows);
     let targets = available_targets(&preview);
     let body_blocked = preview.get("bodyBlocked").and_then(Value::as_bool).unwrap_or(false);
-    Some(open_form(app, parent, HeadingMapForm { rows, available_targets: targets, body_blocked }))
+    let doc_stamp = preview
+        .get("docId").and_then(Value::as_u64)
+        .zip(preview.get("docRev").and_then(Value::as_u64));
+    Some(open_form(app, parent, HeadingMapForm { rows, available_targets: targets, body_blocked, doc_stamp }))
 }
 
 #[cfg(test)]
