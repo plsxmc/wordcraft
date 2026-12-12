@@ -650,7 +650,14 @@ fn column_segment_rects(
     table_paragraphs: bool,
     page_hint: usize,
 ) -> Vec<(usize, wordcraft_geom::Rect)> {
+    // `selectAllTables` yields one collapsed segment per cell paragraph. Calling
+    // `selection_rects` on a collapsed segment routes `paths_between` -> `walk_between`, which
+    // enumerates every cell in the table just to locate one path: a 1000x63 empty table makes
+    // billions of iterations before any rectangle is drawn (#10127 full-review finding
+    // 4899000731). A collapsed segment renders no text highlight at all; its whole-cell
+    // geometry comes from the indexed `collapsed_table_cell_rects` pass below. Skip it here.
     let mut out: Vec<(usize, wordcraft_geom::Rect)> = segments.iter()
+        .filter(|(a, b)| a != b)
         .flat_map(|(a, b)| layout.selection_rects(doc, a, b, page_hint))
         .collect();
     out.extend(collapsed_table_cell_rects(layout, doc, segments, table_paragraphs));
