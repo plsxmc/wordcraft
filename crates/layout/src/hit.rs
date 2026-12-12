@@ -1030,7 +1030,10 @@ impl DocLayout {
         // path, making a 1000x63 table do billions of iterations per paint (#10127 finding
         // 4899000731 / 4899301336). The single path is identical to what `paths_between` returns
         // for an in-range paragraph, so this is semantic-preserving.
-        let single = (a.path == b.path) && doc.para(a.story, &a.path).is_some();
+        // Same story is required: `paths_between` returns no paths for a cross-story range
+        // (Body/[0]/0 vs Part(header)/[0]/4 can share a path), so the fast path must not apply a
+        // header offset to body text (#10127 review finding 4899408504).
+        let single = (a.story == b.story) && (a.path == b.path) && doc.para(a.story, &a.path).is_some();
         let paths: Vec<Path> = if single { vec![a.path.clone()] } else { doc.paths_between(a, b) };
         for path in paths {
             for (pi, it) in self.pieces_in(&mut pages, &path, page_hint) {

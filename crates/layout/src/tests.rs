@@ -4894,6 +4894,25 @@ fn selection_rects_cover_range() {
 }
 
 #[test]
+fn selection_rects_do_not_apply_a_cross_story_offset() {
+    // Body/[0]/4 and Part(header)/[0]/4 can share a path but are different paragraphs. The
+    // single-paragraph fast path must not treat them as one and paint the header offset onto the
+    // body; `paths_between` returns no paths for a cross-story range (#10127 finding 4899408504).
+    crate::test_fonts();
+    let mut d = Document::from_text("Body paragraph");
+    let hp = wordcraft_doc::Paragraph::with_text("Header paragraph", Default::default());
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    d.last_section.headers.default = Some(id);
+    let l = lay(&d);
+    let a = Pos { story: StoryRef::Body, path: Path::top(0), off: 4 };
+    let b = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 4 };
+    // Different stories share the path but still have no common paragraph range.
+    assert_eq!(d.paths_between(&a, &b), Vec::<Path>::new());
+    assert!(l.selection_rects(&d, &a, &b, 0).is_empty(),
+        "a cross-story range must not paint a highlight");
+}
+
+#[test]
 fn single_paragraph_selection_rects_keep_the_table_cell_highlight() {
     // Both endpoints in one table-cell paragraph must still paint that paragraph's text
     // highlight. The single-paragraph fast path in `selection_rects` skips `paths_between`
