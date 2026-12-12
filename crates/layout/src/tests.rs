@@ -4894,6 +4894,28 @@ fn selection_rects_cover_range() {
 }
 
 #[test]
+fn single_paragraph_selection_rects_keep_the_table_cell_highlight() {
+    // Both endpoints in one table-cell paragraph must still paint that paragraph's text
+    // highlight. The single-paragraph fast path in `selection_rects` skips `paths_between`
+    // (which would enumerate the whole table) but must return the same rectangles (#10127).
+    crate::test_fonts();
+    let mut d = Document::from_text("before\nafter");
+    let mut t = Table::new(2, 3, 468.0);
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell text", Default::default()))];
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let cell_path = Path(vec![1, 0, 1, 0]);
+    // Precondition: the whole cell segment is one paragraph (off 0 .. len), like selectAllTables.
+    assert!(d.para(StoryRef::Body, &cell_path).is_some());
+    let len = d.para(StoryRef::Body, &cell_path).unwrap().len();
+    let a = Pos { story: StoryRef::Body, path: cell_path.clone(), off: 0 };
+    let b = Pos { story: StoryRef::Body, path: cell_path, off: len };
+    let fast = l.selection_rects(&d, &a, &b, 0);
+    assert!(!fast.is_empty(), "the cell's own text is highlighted");
+    assert!(fast.iter().any(|(_, r)| r.w > 20.0), "a real text highlight is painted");
+}
+
+#[test]
 fn column_segments_take_the_same_x_range_on_every_line() {
     crate::test_fonts();
     let d = Document::from_text("abcdef\nabcdef\nab");

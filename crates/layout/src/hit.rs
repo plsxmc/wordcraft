@@ -1024,7 +1024,15 @@ impl DocLayout {
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         let mut out = Vec::new();
         let mut pages = PartPages::new(a.story);
-        for path in doc.paths_between(a, b) {
+        // Both endpoints in the same paragraph (e.g. one `selectAllTables` cell segment) need
+        // only that paragraph's pieces. Going through `paths_between` would call `walk_between`,
+        // which enumerates every row and cell of an enclosing table just to rediscover this one
+        // path, making a 1000x63 table do billions of iterations per paint (#10127 finding
+        // 4899000731 / 4899301336). The single path is identical to what `paths_between` returns
+        // for an in-range paragraph, so this is semantic-preserving.
+        let single = (a.path == b.path) && doc.para(a.story, &a.path).is_some();
+        let paths: Vec<Path> = if single { vec![a.path.clone()] } else { doc.paths_between(a, b) };
+        for path in paths {
             for (pi, it) in self.pieces_in(&mut pages, &path, page_hint) {
                 let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
                 let Some(first) = para.lines.get(*l0) else { continue };
