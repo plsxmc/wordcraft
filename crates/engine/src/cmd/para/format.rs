@@ -30,8 +30,11 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
 /// they are.
 pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    // A disjoint selection can span stories: resolve each paragraph with its own story, the same
+    // way `fmt` and `set_props` do. Using the focus story would cancel spacing on an unselected
+    // paragraph with the same path and miss the selected one (#10122 review).
+    for pos in crate::cmd::selected_positions(s) {
+        let (story, path) = (pos.story, pos.path);
         let Some(para) = s.doc.para(story, &path) else { continue };
         let table = table_style_para(&s.doc, story, &path);
         let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
@@ -50,9 +53,11 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+    // A disjoint style selection can span stories. Resolve every selected position with its own
+    // story; using the focus story here can format an unselected paragraph and miss a selected
+    // one (#10122 review).
+    for pos in crate::cmd::selected_positions(s) {
+        let para = s.doc.para_mut(pos.story, &pos.path)?;
         f(&mut para.props);
         para.touch();
     }
@@ -151,8 +156,8 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for pos in crate::cmd::selected_positions(s) {
+        let (story, path) = (pos.story, pos.path);
         let Some(para) = s.doc.para(story, &path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
@@ -209,15 +214,15 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let positions = crate::cmd::selected_positions(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for pos in positions {
+        let (story, path) = (pos.story, pos.path);
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_add(1).min(8);
@@ -237,15 +242,15 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let positions = crate::cmd::selected_positions(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for pos in positions {
+        let (story, path) = (pos.story, pos.path);
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_sub(1);
@@ -277,4 +282,46 @@ pub(super) fn line_spacing(s: &mut Session, v: &Value) -> CmdResult {
         LineSpacing::Multiple(p::req_f32(v, "value")?.clamp(0.06, 132.0))
     };
     ls(s, l)
+}
+
+#[cfg(test)]
+mod cross_story_tests {
+    use std::sync::Arc;
+    use super::*;
+    use crate::{ColumnBlock, Selection};
+    use wordcraft_doc::{PartKind, Pos, StoryRef};
+
+    /// Setting spacing in points across a disjoint selection that spans stories cancels line-based
+    /// spacing in every selected paragraph, using each one's own story (not the focus story).
+    /// `cancel_line_spacing` must use the same per-position story as `set_props` (#10122 review).
+    #[test]
+    fn cancel_line_spacing_uses_each_selected_paragraphs_story() {
+        let mut doc = wordcraft_doc::Document::from_text("BodyOne\nBodyTwo");
+        let hdr = doc.add_part(PartKind::Header, vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("Head", Default::default())))]);
+        let hs = StoryRef::Part(hdr);
+        // Both selected paragraphs have line-based spacing in their style; the focus is in the body.
+        for story in [StoryRef::Body, hs] {
+            let p = doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap();
+            p.props.space_before_lines = Some(2.0);
+        }
+        let mut s = Session::new(doc);
+        let body = Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 };
+        let head = Pos { story: hs, path: wordcraft_doc::Path::top(0), off: 0 };
+        s.sel = Selection { anchor: body.clone(), focus: body.clone() };
+        let segs = vec![(body.clone(), body.clone()), (head.clone(), head.clone())];
+        s.column = Some(ColumnBlock { sel: s.sel.clone(), anchor_x: 0.0, focus_x: 0.0, segments: segs, cells: None });
+
+        s.run("para.set", &serde_json::json!({"props": {"spaceBefore": 12.0}})).unwrap();
+
+        assert_eq!(
+            s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.space_before_lines,
+            Some(0.0),
+            "the body paragraph's line spacing is cancelled"
+        );
+        assert_eq!(
+            s.doc.para(hs, &wordcraft_doc::Path::top(0)).unwrap().props.space_before_lines,
+            Some(0.0),
+            "the header paragraph's line spacing is cancelled too"
+        );
+    }
 }
