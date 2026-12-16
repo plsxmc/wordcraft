@@ -35,6 +35,13 @@ pub struct Style {
     pub linked: Option<String>,
     pub para: ParaProps,
     pub chr: CharProps,
+    /// Document-default paragraph properties folded in from the copy-time sheet when this style
+    /// was adopted. Resolution applies these at the document-defaults layer, *below* the table
+    /// style: an ordinary paragraph keeps its copied spacing, while a table cell keeps the table
+    /// style's own spacing. Kept off `para` so the style chain does not override the table style
+    /// (#10123 round-9 local review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_default_para: Option<Box<ParaProps>>,
     /// Gallery order (lower first).
     pub priority: Option<u32>,
     /// Shown in the Styles gallery on the Home tab.
@@ -818,10 +825,9 @@ impl StyleSheet {
     /// A one-way `w:link` is not a pair: only a paragraph style that links back makes it a twin.
     pub fn is_linked_character_twin(&self, st: &Style) -> bool {
         st.kind == StyleKind::Character
-            && st
-                .linked
-                .as_deref()
-                .is_some_and(|l| self.get(l).is_some_and(|p| p.kind == StyleKind::Paragraph && p.linked.as_deref() == Some(st.id.as_str())))
+            && st.linked.as_deref().is_some_and(|l| {
+                self.get(l).is_some_and(|p| p.kind == StyleKind::Paragraph && p.linked.as_deref() == Some(st.id.as_str()))
+            })
     }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Style> {
         self.styles.iter_mut().find(|s| s.id == id)
