@@ -367,6 +367,9 @@ fn built_in_styles_grey_out_delete_in_the_styles_pane() {
     fn delete_is_disabled(style: &str) -> bool {
         let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
         app.run("styles.create", serde_json::json!({"name": "Callout"})).unwrap();
+        // The pane now defaults to the InUse filter (#10124); this test inspects built-in styles
+        // that the fixture never directly uses, so show all of them.
+        app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
         // Fonts take effect the frame after they are set, so the first frame only installs them.
         let mut fonts = false;
         let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
@@ -838,7 +841,10 @@ fn headings_show_their_list_numbers() {
 fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     use egui_kittest::kittest::Queryable;
 
-    let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    // The pane now defaults to the InUse filter (#10124); the built-in Heading 1 this test
+    // right-clicks is not directly used by the fixture, so show all styles.
+    app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
     let mut fonts = false;
     let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
         |ui, app: &mut crate::WordApp| {
