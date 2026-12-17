@@ -131,13 +131,32 @@ pub(crate) fn ensure_builtin_style(s: &mut Session, id: &str) {
     }
 }
 
+/// The heading before `path` in its own story, for promoted body text.
+fn preceding_heading_level(s: &Session, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> u8 {
+    s.doc
+        .para_paths(story)
+        .into_iter()
+        .take_while(|p| p < path)
+        .filter_map(|p| s.doc.para(story, &p).and_then(|q| heading_level(s, &q.props)))
+        .last()
+        .unwrap_or(1)
+}
+
 /// Promote / Demote (Alt+Shift+Left/Right, ⌃⇧←/→ on macOS), Word's outline keys outside Outline
 /// view: a heading goes up or down one level (Heading 1 and Heading 9 are the ends); body text
 /// promoted becomes a heading at the level of the heading before it (Heading 1 when there is
 /// none) and can't be demoted further; a list item changes list level like Shift+Tab / Tab.
 pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
-    // Outline view: the headings hidden under a collapsed heading move a level with it.
-    let carried = crate::cmd::outline::hidden_subheadings(s);
+    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
+    // Outline view: the headings hidden under a collapsed heading move a level with it. A
+    // table-paragraph selection resolves to exact cross-story targets, so a carry computed from
+    // the merged selection would also move collapsed headings outside the selected tables. Skip
+    // the carry there; ordinary collapsed-heading selections keep it (#10127 review).
+    let carried = if table_paragraphs {
+        Vec::new()
+    } else {
+        crate::cmd::outline::hidden_subheadings(s)
+    };
     let (a, b) = s.sel.ordered();
     // Styles › Select All Instances installs a disjoint column whose instances can sit in
     // different stories. `selected_paths()` drops the story and `paths_between()` only reads

@@ -768,7 +768,8 @@ mod tests {
             focus_x: -1.0,
             segments: vec![(body.clone(), body), (head.clone(), head)],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
 
         s.run("para.defineBullet", &json!({"font": "Wingdings"})).unwrap();
         let levels = s.run("list.get", &json!({})).unwrap()["levels"].clone();

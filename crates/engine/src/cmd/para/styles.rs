@@ -705,7 +705,8 @@ pub(super) fn select_all_of_style(s: &mut Session, v: &Value) -> CmdResult {
             focus_x: STYLE_COLUMN_X,
             segments,
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         // A selection installed by a command must leave equation editing: otherwise the next
         // character still goes into the old equation instead of the selected instance (#10123
         // round-9 review).
@@ -1562,7 +1563,8 @@ mod tests {
                 (wordcraft_doc::Pos::body(0, 4), wordcraft_doc::Pos::body(0, 6)),
             ],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         s.run("para.style", &json!({"style": "Heading1"})).unwrap();
 
         assert!(!bold(&s, 0) && !bold(&s, 1), "the first range lost its direct bold");
@@ -1805,7 +1807,8 @@ mod tests {
             focus_x: 0.0,
             segments: vec![(Pos::body(0, 0), Pos::body(0, 4)), (at(0), at(6))],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         s.run("para.style", &json!({"style": "Heading1"})).unwrap();
 
         let bold = |p: &wordcraft_doc::Paragraph| p.runs.iter().any(|r| r.props.bold == Some(true)) || p.mark.bold == Some(true);
@@ -1986,7 +1989,8 @@ mod tests {
                 (wordcraft_doc::Pos::body(1, 0), wordcraft_doc::Pos::body(1, 1)),
             ],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         s.run("para.style", &json!({"style": "Heading1"})).unwrap();
         assert!(!bold_first(&s), "a partial range after an empty first instance must lose its direct bold");
     }
@@ -2354,7 +2358,8 @@ mod tests {
             focus_x: STYLE_COLUMN_X,
             segments: vec![(cell.clone(), cell.clone()), (body.clone(), body.clone())],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         assert!(!super::super::shades_cells(&s), "mixed cell/body column is paragraph shading");
 
         // A column wholly inside one table still shades cells.
@@ -2364,7 +2369,8 @@ mod tests {
             focus_x: STYLE_COLUMN_X,
             segments: vec![(cell.clone(), cell.clone())],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         assert!(super::super::shades_cells(&s), "a cell-only column still shades cells");
 
         // Two instances in different cells of one table still cannot be written by the
@@ -2375,7 +2381,8 @@ mod tests {
             focus_x: STYLE_COLUMN_X,
             segments: vec![(cell.clone(), cell.clone()), (other_cell.clone(), other_cell)],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         assert!(!super::super::shades_cells(&s), "two cells in one table use paragraph shading");
     }
 
@@ -2810,7 +2817,8 @@ mod tests {
             segments: vec![(bf, Pos { story: StoryRef::Body, path: Path::top(1), off: 12 }),
                            (hf, Pos { story: StoryRef::Part(header), path: Path::top(1), off: 13 })],
             cells: None,
-        });
+                    table_paragraphs: false,
+});
         s.run("para.promote", &json!({})).unwrap();
         let body_style = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.clone().unwrap_or_default();
         let header_style = s.doc.para(StoryRef::Part(header), &Path::top(1)).unwrap().props.style.clone().unwrap_or_default();

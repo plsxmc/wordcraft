@@ -4,6 +4,25 @@ use wordcraft_doc::control::{control_covers_path, control_covers_table_descendan
 /// Resolved paragraph props of the selection: those of the paragraph the caret is in, or of the
 /// last paragraph a selection covers when it ends at the next paragraph's start.
 pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
+    // A table-paragraph selection (CellRange / selectAllTables) stores its real targets in
+    // `column.segments`. Sampling through `para_paths_in` drops the final empty-cell paragraph at
+    // a stream endpoint, so the last covered path can be an ordinary paragraph *between* tables;
+    // an align toggle then reads that paragraph's state instead of the selected cell's (#10127
+    // review). Sample the actual segment targets so every selected cell paragraph, empty ones
+    // included, is eligible.
+    if s.cell_range().is_some() || s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        if let Some(segs) = s.column_segments() {
+            let focus = &s.sel.focus;
+            let sample = segs.iter()
+                .find(|(a, b)| a.story == focus.story && a.path == focus.path && b.story == focus.story)
+                .or_else(|| segs.first())
+                .map(|(a, _)| (a.story, a.path.clone()));
+            if let Some((story, path)) = sample {
+                let props = s.doc.para(story, &path).map(|p| p.props.clone()).unwrap_or_default();
+                return s.doc.styles.resolve_para(&props);
+            }
+        }
+    }
     // A selection ending at the next paragraph's start doesn't format that paragraph (#418), so
     // its state comes from the last paragraph it does cover.
     let (a, b) = s.sel.ordered();
@@ -229,6 +248,25 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
     sel_result(s)
 }
 
+/// Like [`fmt`], but the callback also receives each target's *resolved* reading order. Alignment
+/// is visual, so a paragraph with no direct `bidi` must be interpreted in its own effective
+/// direction, not the focused paragraph's: a table-paragraph selection can span an LTR body cell
+/// and an RTL header cell, and using the focus direction for both aligns the body cell wrong
+/// (#10127 review).
+fn fmt_directional(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    // Keep the P3 all-or-nothing lock preflight on the P9 per-paragraph direction path.
+    check_fmt_unlocked(s, &crate::cmd::selected_positions(s))?;
+    for (story, path) in crate::cmd::selected_para_targets(s) {
+        let bidi = s.doc.para(story, &path)
+            .map(|p| s.doc.styles.resolve_para(&p.props).bidi)
+            .unwrap_or(false);
+        let para = s.doc.para_mut(story, &path)?;
+        f(&mut para.props, bidi);
+        para.touch();
+    }
+    sel_result(s)
+}
+
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
 /// Resolve each target paragraph's own direction before converting a page edge. A paragraph can
@@ -256,12 +294,14 @@ pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     // resolved direction below.
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    align_in_each_direction(s, |p| target.map_or(Align::Left, |a| a.visual(p.bidi)))
+    fmt_directional(s, &|p, rtl| {
+        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
+    })
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    align_in_each_direction(s, |p| a.visual(p.bidi))
+    fmt_directional(s, &|p, rtl| p.align = Some(a.visual(rtl)))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
@@ -491,7 +531,7 @@ mod cross_story_tests {
         let head = Pos { story: hs, path: wordcraft_doc::Path::top(0), off: 0 };
         s.sel = Selection { anchor: body.clone(), focus: body.clone() };
         let segs = vec![(body.clone(), body.clone()), (head.clone(), head.clone())];
-        s.column = Some(ColumnBlock { sel: s.sel.clone(), anchor_x: 0.0, focus_x: 0.0, segments: segs, cells: None });
+        s.column = Some(ColumnBlock { sel: s.sel.clone(), anchor_x: 0.0, focus_x: 0.0, segments: segs, cells: None, table_paragraphs: false });
 
         s.run("para.set", &serde_json::json!({"props": {"spaceBefore": 12.0}})).unwrap();
 

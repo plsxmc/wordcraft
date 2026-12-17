@@ -4,6 +4,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod caret;
 pub mod chart;
+pub mod cleanup_tools;
 pub mod citations;
 pub mod column;
 pub mod connectors;
@@ -72,6 +73,7 @@ pub fn registry() -> Registry {
     v.extend(paste::specs());
     v.extend(format::specs());
     v.extend(heading_tools::specs());
+    v.extend(cleanup_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());
@@ -174,6 +176,21 @@ pub fn selected_positions(s: &Session) -> Vec<Pos> {
     }
     let (a, b) = s.sel.ordered();
     s.doc.para_paths_in(&a, &b).into_iter().map(|path| Pos { story: a.story, path, off: 0 }).collect()
+}
+
+/// Paragraph targets with the story each one belongs to, for paragraph commands that must not
+/// assume every selected paragraph is in `sel.focus.story`. `tools.selectAllTables` builds a
+/// `cells: None` table-paragraph block whose segments can span several tables in body, header and
+/// footer stories; formatting must reach each selected table without touching the ordinary
+/// paragraphs between them or silently succeeding with no paths when the ranges are merged across
+/// stories (#10127 full-review review 6316998207, outside-diff, Major). Ordinary stream selection
+/// keeps the single-story path list, so callers that need only paths can still use `selected_paths`.
+pub fn selected_para_targets(s: &Session) -> Vec<(wordcraft_doc::StoryRef, wordcraft_doc::Path)> {
+    // Delegate to the story-qualified target resolver that carries the P1/P3 disjoint-column
+    // semantics. It uses `column.segments` for `tools.selectAllTables`, CellRange and Styles ›
+    // Select All Instances alike, so a P9 table-paragraph command cannot flatten body/header
+    // paths into the focus story and a P3 style column cannot lose its matches (#10127 merge).
+    selected_positions(s).into_iter().map(|p| (p.story, p.path)).collect()
 }
 
 /// What one selection deletion actually did, for IME outcome classification.
