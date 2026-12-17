@@ -2341,7 +2341,8 @@ fn shortcuts_run_after_a_pane_resize() {
 
     let mut a = app();
     // The Styles pane now defaults to the InUse filter (#10124); this test needs its frame
-    // regardless of which styles the empty fixture uses, so show all styles.
+    // regardless of which styles the empty fixture uses, so show all styles. The pane then
+    // lists non-hidden, non-table styles without a used-styles filter.
     a.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
     a.run("view.stylesPane", json!({"value": true})).unwrap();
     let mut h = harness(a);
