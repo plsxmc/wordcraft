@@ -7039,6 +7039,29 @@ mod budget_tests {
     }
 
     #[test]
+    fn malformed_budget_keeps_main_part_corrupt_ahead_of_unused_warnings_in_both_orders() {
+        // XML-MALFORMED findings are held and flushed Corrupt first, then Error, then Warning,
+        // so under a caller-lowered per-rule budget an unused part's Warning cannot displace
+        // the main part's Corrupt, whatever the entry order.
+        let unused1 = ("word/unused1.xml", b"<root><oops></root>".to_vec());
+        let unused2 = ("word/unused2.xml", b"<root><oops></root>".to_vec());
+        let main = ("word/document.xml", format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p></w:body></w:document>"#).into_bytes());
+        let limits = Limits { findings_per_rule: 1, ..Limits::default() };
+        for middle in [[unused1.clone(), unused2.clone(), main.clone()], [main.clone(), unused1.clone(), unused2.clone()]] {
+            let mut entries = vec![("[Content_Types].xml", content_types()), ("_rels/.rels", package_rels())];
+            entries.extend(middle);
+            entries.push(("word/_rels/document.xml.rels", doc_rels()));
+            let report = validate_bytes_limited(&tiny_zip(&entries), limits);
+            let malformed: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
+            assert_eq!(malformed.len(), 1, "{report:?}");
+            assert_eq!(malformed[0].severity, Severity::Corrupt, "{report:?}");
+            assert_eq!(malformed[0].part.as_deref(), Some("word/document.xml"), "{report:?}");
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.starts_with("more than 1 XML-MALFORMED")), "{report:?}");
+        }
+    }
+
+    #[test]
     fn malformed_budget_keeps_first_reachable_error_ahead_of_unused_warning_and_second_error() {
         // Cap-one with three grades in play: an unused part's Warning is seen first, then two
         // reachable parts' Errors, one from the decode path (invalid UTF-8) and one from the

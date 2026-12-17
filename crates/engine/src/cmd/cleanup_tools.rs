@@ -1099,7 +1099,7 @@ mod tests {
         let hist = wordcraft_doc::edit::Fragment::new(
             vec![Block::Para(para("HistoryFace"))], Default::default(), Default::default());
         s.clipboard = Some(clip);
-        s.clip_history.push(&hist, "x", s.doc.styles.clone(), s.doc.numbering.clone());
+        s.clip_history.push(&hist, "x", s.doc.styles.clone(), s.doc.numbering.clone(), std::sync::Arc::new(Vec::new()));
 
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
         assert!(s.doc.styles.get("ClipFace").is_some(), "ordinary clipboard must protect its own style");

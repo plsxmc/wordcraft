@@ -1,17 +1,10 @@
 //! Undo, clipboard, find & replace, Go To, Format Painter.
 
-// Aliases retained for the `#[cfg(test)]` submodules below (the P3 clipboard-history
-// code uses fully-qualified paths, so these are unused in the non-test build).
-#[cfg(test)]
 use std::sync::Arc;
-#[cfg(test)]
-use wordcraft_doc::styles::StyleSheet;
-#[cfg(test)]
-use wordcraft_doc::Numbering;
-
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Path, Pos, StoryRef};
+use wordcraft_doc::styles::StyleSheet;
+use wordcraft_doc::{Numbering, Path, Pos, StoryRef};
 
 use super::{delete_selection, find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -300,7 +293,8 @@ pub(crate) fn copy_result_with_history(s: &mut Session, f: Fragment, text: Strin
     if let Some(f) = &s.clipboard {
         let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
         let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
-        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
+        let revisions = s.clipboard_revisions.clone().unwrap_or_else(|| Arc::new(s.doc.revisions.clone()));
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering, revisions);
     }
     Ok(r)
 }
@@ -346,8 +340,10 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
     s.clipboard = Some(f);
     s.clipboard_styles = Some(d.styles);
     // Pair the copy-time numbering table with the styles snapshot: history paste imports and
-    // remaps the referenced lists from it (#10123 round-8 review, edit.rs:440).
+    // remaps the referenced lists from it (#10123 round-8 review, edit.rs:440). The revision
+    // table travels too so later inserts resolve copied ins/del indices (#10131).
     s.clipboard_numbering = Some(d.numbering);
+    s.clipboard_revisions = Some(Arc::new(s.doc.revisions.clone()));
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -417,7 +413,8 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
     let (pasted, source_styles, source_numbering) = super::paste::paste_content_with_styles(s, v)?;
     match pasted {
         super::paste::Pasted::Fragment(mut frag) => {
-            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
+            let source_revisions = s.clipboard_revisions.clone();
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
             if super::paste_cells::paste_over_selection(s, &frag)? {
                 return sel_result(s);
             }
@@ -437,7 +434,8 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
     match super::paste::paste_content_with_styles(s, v)? {
         (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering) => {
-            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
+            let source_revisions = s.clipboard_revisions.clone();
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
             super::paste::insert_as_is_spaced(s, frag)?;
         }
         (super::paste::Pasted::Text(text), _, _) => super::paste::insert_text(s, &text)?,
@@ -467,8 +465,6 @@ const CLIP_PREVIEW_CHARS: usize = 120;
 #[derive(Clone, Debug)]
 pub struct ClipItem {
     pub fragment: Fragment,
-    /// Its plain text.
-    pub text: String,
     /// The style definitions the fragment's style IDs were resolved against at copy time. An
     /// item pasted later must use these, not a newer copy's or the current document's sheet
     /// (#10123 round-4 review).
@@ -478,6 +474,11 @@ pub struct ClipItem {
     /// definition instead of dangling or binding to an unrelated destination list
     /// (#10123 round-8 review, edit.rs:440).
     pub(crate) numbering: std::sync::Arc<wordcraft_doc::numbering::Numbering>,
+    /// The revision table referenced by tracked changes in the copied fragment and styles.
+    /// A pasted `ins`/`del` index only resolves against the table it was copied with (#10131).
+    pub(crate) revisions: Arc<Vec<wordcraft_doc::Revision>>,
+    /// Its plain text.
+    pub text: String,
     /// Rough memory use of the fragment content (text, paragraph overhead, media).
     bytes: usize,
     /// Rough memory use of the retained stylesheet snapshot. Each item keeps a full sheet, so
@@ -563,11 +564,14 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>, numbering: std::sync::Arc<wordcraft_doc::numbering::Numbering>) {
+    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>, numbering: std::sync::Arc<wordcraft_doc::numbering::Numbering>, revisions: Arc<Vec<wordcraft_doc::Revision>>) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
-        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media);
+        // #10131 review 4904552710: the copied revision table is retained metadata too; a tiny
+        // copy from a document with a huge revision table must count it toward the budget.
+        let metadata = serde_json::to_string(&*revisions).map(|s| s.len()).unwrap_or(0);
+        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media).saturating_add(metadata);
         let sheet_bytes = stylesheet_bytes(&styles);
         let num_bytes = numbering_bytes(&numbering);
         if bytes.saturating_add(sheet_bytes).saturating_add(num_bytes) > CLIP_ITEM_BYTES || f.blocks.is_empty() {
@@ -577,7 +581,7 @@ impl ClipHistory {
         // definition changed has the same fragment+text and must refresh the retained snapshot:
         // otherwise the newest item resolves its style ids against the older sheet (#10123
         // round-5 review, edit.rs:489 duplicate handling). Suppress only a truly identical copy.
-        let same_content = |i: &ClipItem| i.text == text && i.fragment == *f;
+        let same_content = |i: &ClipItem| i.text == text && i.fragment == *f && *i.revisions == *revisions;
         if let Some(first) = self.items.first_mut().filter(|i| same_content(i)) {
             let mut changed = false;
             if *first.styles != *styles {
@@ -590,13 +594,17 @@ impl ClipHistory {
                 first.numbering = numbering.clone();
                 changed = true;
             }
+            if *first.revisions != *revisions {
+                first.revisions = revisions.clone();
+                changed = true;
+            }
             // A refreshed duplicate can grow the retained snapshots past the total budget even
             // though its own bytes fit; fall through to the shared eviction check instead of an
             // early return. An unchanged duplicate stays a no-op (#10123 round-9 local review,
             // edit.rs:533).
             if !changed { return; }
         } else {
-            self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), styles, numbering, bytes, sheet_bytes, numbering_bytes: num_bytes });
+            self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), styles, numbering, revisions, bytes, sheet_bytes, numbering_bytes: num_bytes });
             self.items.truncate(CLIP_MAX_ITEMS);
         }
         // Content bytes always count; a retained stylesheet/numbering counts once per distinct
@@ -667,9 +675,10 @@ fn clip_takes_only_runs(f: &Fragment) -> bool {
     matches!(f.blocks.as_slice(), [wordcraft_doc::Block::Para(_)])
 }
 
-fn paste_clip(s: &mut Session, f: Fragment, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>, numbering: std::sync::Arc<wordcraft_doc::numbering::Numbering>) -> CmdResult {
+fn paste_clip(s: &mut Session, item: &ClipItem) -> CmdResult {
+    let f = item.fragment.clone();
     let include_outer = !clip_takes_only_runs(&f);
-    let (adopted, _) = s.doc.adopt_fragment_full_with_numbering(&f, &styles, &numbering, include_outer);
+    let (adopted, _) = s.doc.adopt_fragment_full_with_numbering(&f, &item.styles, &item.numbering, include_outer);
     let saved_clip = s.clipboard.replace(adopted);
     // The fragment is already re-adopted against the destination's sheets above. The ordinary
     // `paste()` path (kept from #10122's spaced-paste work) re-adopts once more from the
@@ -678,44 +687,43 @@ fn paste_clip(s: &mut Session, f: Fragment, styles: std::sync::Arc<wordcraft_doc
     // (#10123 R11 review). Both snapshots are restored afterwards.
     let saved_styles = s.clipboard_styles.take();
     let saved_numbering = s.clipboard_numbering.take();
+    // #10131: the revision table the item was copied with must be visible to the paste path's
+    // ins/del index remap, just like its styles and numbering.
+    let saved_revisions = s.clipboard_revisions.replace(item.revisions.clone());
     let r = paste(s, &json!({}));
     s.clipboard_styles = saved_styles;
     s.clipboard_numbering = saved_numbering;
+    s.clipboard_revisions = saved_revisions;
     s.clipboard = saved_clip;
     r
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
-    let item = s.clip_history.items.get(i).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    let f = item.fragment.clone();
-    let styles = item.styles.clone();
-    let numbering = item.numbering.clone();
-    paste_clip(s, f, styles, numbering)
+    let item = s.clip_history.items.get(i).cloned().ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
+    paste_clip(s, &item)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
-    let all: Vec<(Fragment, std::sync::Arc<wordcraft_doc::styles::StyleSheet>, std::sync::Arc<wordcraft_doc::numbering::Numbering>)> =
-        s.clip_history.items.iter().rev().map(|x| (x.fragment.clone(), x.styles.clone(), x.numbering.clone())).collect();
+    let all: Vec<ClipItem> = s.clip_history.items.iter().rev().cloned().collect();
     let multiple = all.len() > 1;
-    for (i, (f, styles, numbering)) in all.into_iter().enumerate() {
+    for (i, item) in all.iter().enumerate() {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it. Re-adopt against the item's copy-time
-            // sheet and numbering first, as `paste_clip` does for a single item
-            // (#10123 round-5 review + round-8 numbering). Only the first item meets the text
-            // already there, so it gets the space it may need (#10122 spaced paste).
-            let include_outer = !clip_takes_only_runs(&f);
-            let (adopted, _) = s.doc.adopt_fragment_full_with_numbering(&f, &styles, &numbering, include_outer);
-            let r = if i == 0 {
-                super::paste::insert_as_is_spaced(s, adopted)
+            // previous item or insert rows ahead of it. The item still brings its own styles,
+            // numbering and revision ids, just like a single-item paste. Only the first item
+            // meets the text already there (and gets the space it may need).
+            let mut frag = item.fragment.clone();
+            let source_revisions = Some(item.revisions.clone());
+            super::paste::adopt_fragment_styles(s, &mut frag, &item.styles, &item.numbering, &source_revisions);
+            if i == 0 {
+                super::paste::insert_as_is_spaced(s, frag)?;
             } else {
-                super::paste::insert_as_is(s, adopted)
-            };
-            r?;
+                super::paste::insert_as_is(s, frag)?;
+            }
         } else {
-            return paste_clip(s, f, styles, numbering);
+            return paste_clip(s, item);
         }
     }
     sel_result(s)
@@ -1398,17 +1406,17 @@ mod shortcut_tests {
             ..Default::default()
         });
         let mut h = ClipHistory::default();
-        h.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), Arc::new(huge));
+        h.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), Arc::new(huge), Arc::new(Vec::new()));
         assert!(h.is_empty(), "an oversized numbering snapshot (incl. override text) is not collected");
 
         // Duplicate refresh: re-copying the same text/fragment with a *larger* table must grow
         // the retained item's numbering byte estimate.
-        h.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), small());
+        h.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), small(), Arc::new(Vec::new()));
         assert_eq!(h.len(), 1);
         let before = h.items()[0].numbering_bytes;
         let mut bigger = small().as_ref().clone();
         bigger.abstracts[0].levels = vec![Level { text: "y".repeat(64), ..Default::default() }; 64];
-        h.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), Arc::new(bigger));
+        h.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), Arc::new(bigger), Arc::new(Vec::new()));
         assert_eq!(h.len(), 1, "a re-copy stays one item");
         assert!(h.items()[0].numbering_bytes > before,
             "the duplicate refresh recomputes the numbering byte count");
@@ -1420,7 +1428,7 @@ mod shortcut_tests {
         styled.abstracts[0].levels = vec![Level {
             style: Some("z".repeat(CLIP_ITEM_BYTES + 8)), ..Default::default()
         }];
-        style_only.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), Arc::new(styled));
+        style_only.push(&frag(), "x", Arc::new(wordcraft_doc::styles::StyleSheet::empty()), Arc::new(styled), Arc::new(Vec::new()));
         assert!(style_only.is_empty(),
             "a snapshot whose size is entirely a level style id is not collected");
 
@@ -1429,7 +1437,7 @@ mod shortcut_tests {
         let mut latent_h = ClipHistory::default();
         let mut latent = wordcraft_doc::styles::StyleSheet::empty();
         latent.latent_styles = Some("q".repeat(CLIP_ITEM_BYTES + 8));
-        latent_h.push(&frag(), "x", Arc::new(latent), small());
+        latent_h.push(&frag(), "x", Arc::new(latent), small(), Arc::new(Vec::new()));
         assert!(latent_h.is_empty(), "an oversized latentStyles table is not collected");
     }
 
@@ -1454,13 +1462,50 @@ mod clip_history_tests {
         alt.nums.push(wordcraft_doc::numbering::Num { id: 7, abstract_id: 1, ..Default::default() });
         let b = Arc::new(alt);
 
-        h.push(&frag, "Same", styles.clone(), a);
+        h.push(&frag, "Same", styles.clone(), a, Arc::new(Vec::new()));
         assert_eq!(h.len(), 1);
-        h.push(&frag, "Same", styles.clone(), b.clone());
+        h.push(&frag, "Same", styles.clone(), b.clone(), Arc::new(Vec::new()));
         assert_eq!(h.len(), 1, "a re-copy refreshes the newest item in place");
         assert_eq!(h.items()[0].numbering.nums.len(), 1,
             "the refreshed item carries the newest copy-time numbering");
-        h.push(&frag, "Same", styles, b);
+        h.push(&frag, "Same", styles, b, Arc::new(Vec::new()));
         assert_eq!(h.len(), 1, "an unchanged re-copy is deduplicated");
+    }
+
+    #[test]
+    fn history_keeps_same_text_with_different_source_definitions() {
+        let mut h = ClipHistory::default();
+        let frag = Fragment::new(
+            vec![wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new())],
+            Default::default(),
+            Default::default(),
+        );
+        let styles = Arc::new(StyleSheet::default());
+        let a = Arc::new(Numbering::default());
+        let mut alt = Numbering::default();
+        alt.nums.push(wordcraft_doc::numbering::Num { id: 7, abstract_id: 1, ..Default::default() });
+        let b = Arc::new(alt);
+
+        h.push(&frag, "Same", styles.clone(), a, Arc::new(Vec::new()));
+        assert_eq!(h.len(), 1);
+        h.push(&frag, "Same", styles.clone(), b.clone(), Arc::new(Vec::new()));
+        assert_eq!(h.len(), 1, "a re-copy refreshes the newest item in place");
+        assert_eq!(h.items()[0].numbering.nums.len(), 1, "the newest copy-time numbering wins");
+        h.push(&frag, "Same", styles.clone(), b.clone(), Arc::new(Vec::new()));
+        assert_eq!(h.len(), 1, "an identical copy is still deduplicated");
+
+        // #10131 review 4903570776: two copies with equal fragments/styles/numbering but
+        // different revision authors are different formatting choices. History paste installs
+        // the copy's own revision table, so deduplicating them would install the wrong author.
+        let revs_alice = Arc::new(vec![wordcraft_doc::Revision::new(
+            wordcraft_doc::RevisionKind::Format, "Alice", "2026-01-01T00:00:00Z")]);
+        let revs_bob = Arc::new(vec![wordcraft_doc::Revision::new(
+            wordcraft_doc::RevisionKind::Format, "Bob", "2026-02-02T00:00:00Z")]);
+        h.push(&frag, "Same", styles.clone(), b.clone(), revs_alice);
+        assert_eq!(h.len(), 2, "a different revision table is a different history item");
+        h.push(&frag, "Same", styles.clone(), b.clone(), revs_bob.clone());
+        assert_eq!(h.len(), 3, "a different author at revision 0 is kept too");
+        h.push(&frag, "Same", styles, b, revs_bob);
+        assert_eq!(h.len(), 3, "an identical copy is still deduplicated after revisions");
     }
 }

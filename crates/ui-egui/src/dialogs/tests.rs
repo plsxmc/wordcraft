@@ -3640,6 +3640,13 @@ fn modify_style_fractional_spacing_in_lines_survives_paragraph_tab_focus() {
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
+#[test]
+#[test]
+#[test]
+#[test]
+#[test]
+#[test]
+#[test]
 fn modify_style_ok_with_no_edits_preserves_own_properties_and_base_inheritance() {
     let mut app = app_with("Some document text.");
     app.run("styles.create", json!({"name": "BaseStyle", "basedOn": "Normal"})).unwrap();

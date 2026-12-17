@@ -1,5 +1,5 @@
 use super::*;
-use crate::{StoryRef, Table};
+use crate::{StoryRef, Style, Table};
 
 fn doc(lines: &[&str]) -> Document {
     Document::from_text(&lines.join("\n"))
@@ -2125,6 +2125,21 @@ fn copy_range_preserves_table_between_paragraphs() {
     assert!(matches!(&frag.blocks[2], Block::Para(p) if p.text == "Outro"));
 }
 
+/// #10131 review finding 4902316877: ending at an empty cell of a retained whole table must
+/// not flag an endpoint paragraph that was never copied. Fitting can expand the table later and
+/// `insert_heading_fragment` would then delete a real cell paragraph as a placeholder.
+#[test]
+fn copy_range_ending_in_a_retained_tables_empty_cell_has_no_endpoint_placeholder() {
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(Table::new(1, 2, 200.0)))];
+    let a = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    let b = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 0 };
+    let frag = d.copy_range(&a, &b);
+    assert_eq!(frag.blocks.len(), 1, "the whole table is retained as one block");
+    assert!(matches!(&frag.blocks[0], Block::Table(_)), "no endpoint paragraph was copied");
+    assert!(!frag.trailing_endpoint_is_placeholder, "an empty final cell is not a copied endpoint paragraph");
+}
+
 /// #5906: Copy range across cells inside a table preserves all traversed paragraphs in linear order.
 #[test]
 fn copy_range_linear_cross_cells_preserves_all_traversed_paragraphs() {
@@ -2267,6 +2282,7 @@ fn select_paragraph_copy_ends_at_next_paragraph_start_without_extra_pasted_parag
     src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
     let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
     assert!(frag.includes_paragraph_boundary);
+    assert!(frag.trailing_endpoint_is_placeholder, "the next paragraph's start is only a marker");
     assert_eq!(frag.blocks.len(), 2, "the endpoint block carries the paragraph mark for inline paste");
 
     let mut d = doc(&["target"]);
@@ -2339,8 +2355,8 @@ fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
         let mut d = doc(&["target"]);
         d.settings.track_changes = true;
         let at = Pos::body(0, if at_start { 0 } else { 6 });
-        let (end, breaks, structural) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
-        assert!(structural, "a complete Heading2 copy takes the structural path even with Track Changes off");
+        let (end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&at, &frag, false).unwrap();
+        assert!(structural, "the heading fragment is a structural paste");
         let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
         for i in from..to {
             if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
@@ -2376,8 +2392,8 @@ fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
 
     let mut d = doc(&["target", "next"]);
     d.settings.track_changes = true;
-    let (end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
-    assert!(structural, "the heading+table fragment takes the structural path");
+    let (end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag, false).unwrap();
+    assert!(structural, "the heading-table fragment is a structural paste");
     let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
     assert_eq!((from, to), (0, 2), "only the pasted heading and table are new");
     for i in from..to {
@@ -2416,6 +2432,33 @@ fn structural_break_bounds_use_fitted_blocks_for_a_too_deep_table() {
     assert!(!super::structural_heading(&d, &fitted, frag.trailing_endpoint_is_placeholder), "fitted endpoint placeholder must not be structural");
 }
 
+/// #10131 review finding 4901301185: an ordinary copy from a heading through a table to the next
+/// paragraph's offset 0 records an empty endpoint placeholder. `insert_heading_fragment` drops it
+/// and returns the caret in the original destination, so the table-ending bound must be derived
+/// from the effective blocks (placeholder removed) — not the raw tail, which still shows a Para.
+#[test]
+fn tracked_heading_table_with_endpoint_placeholder_keeps_the_original_mark_untracked() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let mut frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+            Block::Para(Paragraph::new()),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+    frag.trailing_endpoint_is_placeholder = true;
+
+    let mut d = doc(&["target", "next"]);
+    d.settings.track_changes = true;
+    let (_end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag, false).unwrap();
+    assert!(structural, "the heading-table fragment is structural even with a trailing placeholder");
+    let (_from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+    assert_eq!(to, 2, "the destination's original paragraph mark must stay out of the inserted bounds");
+}
+
 /// An empty heading copied as the endpoint of a normal range carries the paragraph break for an
 /// inline paste. It must not turn that paste into a three-paragraph structural insertion, and the
 /// right half of the destination must keep its own paragraph style.
@@ -2451,14 +2494,14 @@ fn tracked_heading_table_paste_at_end_tracks_the_created_tail_paragraph() {
 
     let mut only = doc(&["target"]);
     only.settings.track_changes = true;
-    let (end, breaks, _) = only.insert_fragment_with_breaks(&Pos::body(0, 6), &frag).unwrap();
+    let (end, breaks, _, _) = only.insert_fragment_with_breaks(&Pos::body(0, 6), &frag, false).unwrap();
     let (from, to) = breaks.unwrap();
     assert!(to > end.path.last(), "the created tail paragraph is inside the new-break bounds");
     assert_eq!(from, 1);
 
     let mut with_next = doc(&["target", "next"]);
     with_next.settings.track_changes = true;
-    let (end, breaks, _) = with_next.insert_fragment_with_breaks(&Pos::body(0, 6), &frag).unwrap();
+    let (end, breaks, _, _) = with_next.insert_fragment_with_breaks(&Pos::body(0, 6), &frag, false).unwrap();
     let (_, to) = breaks.unwrap();
     assert_eq!(to, end.path.last(), "an existing following paragraph stays untracked");
 }
@@ -3935,4 +3978,22 @@ fn adopt_fragment_undefined_parent_follows_copy_time_normal_not_live() {
     let Block::Para(pasted) = &out.blocks[0] else { panic!() };
     assert_eq!(live.styles.resolve_char(pasted.props.style.as_deref(), &CharProps::default()).size,
                12.0, "A must inherit the copy-time Normal (12pt), not the live Normal (20pt)");
+}
+
+/// #10131 review 6318723012: navigation recognizes TOC styles by display name as well as id.
+/// A localized TOC entry that kept a non-TOC id must not become a structural heading just because
+/// its style carries an outline level.
+#[test]
+fn toc_style_name_with_a_non_toc_id_is_not_a_heading() {
+    let mut d = doc(&["entry"]);
+    Arc::make_mut(&mut d.styles).upsert(Style {
+        id: "Sumrio3".into(),
+        name: "toc 3".into(),
+        kind: crate::StyleKind::Paragraph,
+        para: crate::ParaProps { outline_level: Some(2), ..Default::default() },
+        ..Default::default()
+    });
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Sumrio3".into());
+    let blocks: Vec<Block> = d.body.iter().map(|b| (**b).clone()).collect();
+    assert!(!fragment_has_heading(&d, &blocks), "the localized TOC name must exclude heading detection");
 }

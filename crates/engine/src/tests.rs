@@ -2383,9 +2383,11 @@ fn rich_paste_keeps_the_sources_style_definitions_for_emphasis() {
     let mut s = s();
     let dest_heading = Style { id: "Heading1".into(), name: "heading 1".into(), kind: StyleKind::Paragraph, ..Default::default() };
     Arc::make_mut(&mut s.doc.styles).upsert(dest_heading);
-    let (_, aligned, _, source) = crate::cmd::paste::clipboard_content(&mut s, &json!({"html": "<h1>Title</h1>"})).unwrap();
-    let source_h1 = source.get("Heading1").expect("the source defines Heading1");
-    assert_ne!(source_h1, aligned.get("Heading1").unwrap(), "source and destination definitions differ");
+    let (_, aligned, _) = crate::cmd::paste::clipboard_content(&mut s, &json!({"html": "<h1>Title</h1>"})).unwrap();
+    // Rich input hands back destination-aligned definitions: adopting them again is a no-op
+    // instead of a second remap that would move a list 1 -> 3 and lose its number (#10131).
+    assert_eq!(aligned.get("Heading1").unwrap(), s.doc.styles.get("Heading1").unwrap(),
+        "the returned sheet must be aligned with the destination");
 }
 
 #[test]
@@ -5279,6 +5281,49 @@ fn tracked_style_definition_changes_are_recorded_and_resolved() {
         run(&mut s, command, json!({}));
         assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.italic, italic, "{command} resolves the navigated style definition");
         assert_eq!(run(&mut s, "review.changes", json!({})), json!([]), "{command} leaves no style change behind");
+    }
+}
+
+/// #10131 review 6318723012: a self-targeted, zero-block Move must not discard the change
+/// Next Change selected, even though the dispatcher normally forgets the target on a move.
+#[test]
+fn no_op_move_keeps_the_navigated_review_target() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "One\nTwo\nThree"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}}));
+    run(&mut s, "para.heading1", json!({}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"bold": true}}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "review.nextChange", json!({}));
+    assert!(s.review_target.is_some(), "Next Change must install a target");
+    let r = run(&mut s, "nav.move", json!({"path": [0], "before": [2]}));
+    assert_eq!(r["moved"], json!(0));
+    assert!(s.review_target.is_some(), "a no-op Move must keep the target");
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, None, "Accept/Reject still resolves it");
+}
+
+/// #10131 review 4907467508: a section edit refused by validation leaves the document and
+/// selection intact, so the change Next Change selected must survive — not just for Move.
+#[test]
+fn refused_section_edit_keeps_the_navigated_review_target() {
+    for command in ["nav.remove", "nav.cut", "nav.promote", "nav.demote", "nav.move"] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "One\nTwo\nThree"}));
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}}));
+        run(&mut s, "para.heading1", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"bold": true}}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        run(&mut s, "review.nextChange", json!({}));
+        assert!(s.review_target.is_some(), "{command}: Next Change must install a target");
+        // A path to no paragraph is refused by heading() before anything is edited.
+        let r = s.run(command, &json!({"path": [99]}));
+        assert!(r.is_err(), "{command}: an out-of-range section must be refused: {r:?}");
+        assert!(s.review_target.is_some(), "{command}: a refused section edit must keep the target");
+        run(&mut s, "review.reject", json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, None, "{command}: Accept/Reject still resolves it");
     }
 }
 

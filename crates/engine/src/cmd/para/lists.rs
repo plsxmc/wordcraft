@@ -30,14 +30,13 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
     // Toggle: if every selected paragraph already has this kind of list, remove it.
+    // #10131 review 4903013905: the removal branch writes through `fmt`, which resolves each
+    // selected position in its own story. Read the same positions here; using `selected_paths`
+    // with the focus story reads the body paragraph twice for a body+header column and can turn
+    // "apply bullets" into "remove bullets".
     let current: Vec<Option<NumRef>> = crate::cmd::selected_positions(s)
         .iter()
-        .map(|at| {
-            s.doc
-                .para(at.story, &at.path)
-                .and_then(|x| s.doc.styles.resolve_para(&x.props).numbering)
-                .filter(|n| n.num != 0)
-        })
+        .map(|at| s.doc.para(at.story, &at.path).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
         .collect();
     let remove = off || (!current.is_empty() && current.iter().all(|n| {
         n.as_ref().is_some_and(|n| same_kind_for(s, v, kind, n))

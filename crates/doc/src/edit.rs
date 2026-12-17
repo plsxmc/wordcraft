@@ -564,8 +564,10 @@ impl KeptLinks {
                 at = doc.parts.get(&id).and_then(|p| p.body.next);
             }
         }
-        // Empty: nothing visible that linking would hide behind the pasted box's story.
-        if !doc.story_is_empty(crate::StoryRef::Part(n)) {
+        // Empty: nothing but blank paragraphs. A picture or other object reads as no text, and a
+        // table holds content too; either would be hidden behind the pasted box's story.
+        let blank = |b: &Arc<Block>| matches!(&**b, Block::Para(p) if p.objects.is_empty() && p.text.trim().is_empty());
+        if !doc.story(crate::StoryRef::Part(n)).is_some_and(|bl| bl.iter().all(blank)) {
             return kept;
         }
         self.taken.insert(n);
@@ -3705,33 +3707,40 @@ impl Document {
         self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
-    /// Insert a fragment and report structural-insertion metadata: the block range whose
-    /// paragraph marks are newly inserted (under Track Changes) and whether the fragment took
-    /// the structural-heading path at all. The structural flag is returned even when Track
-    /// Changes is off, so callers must not infer "ordinary insertion" from `breaks == None`
-    /// (#10122 review). The ordinary `insert_fragment` callers keep their existing API; the
-    /// paste command uses this metadata so a paste at the start or end of a paragraph neither
-    /// reformats the destination nor leaves a new break untracked.
-    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
-        // Decide structural from the same fitted blocks the insertion path uses, so a too-deep
-        // table's inner heading cannot inflate the reported break bounds (#10122 review).
-        let structural =
-            frag.includes_paragraph_boundary && structural_heading(self, &fitted_fragment_blocks(frag, pos), frag.trailing_endpoint_is_placeholder);
+    /// Insert a fragment and, for a structural heading paste under Track Changes, report the
+    /// block range whose paragraph marks are newly inserted. The ordinary `insert_fragment`
+    /// callers keep their existing API; the paste command uses these bounds so a paste at the
+    /// start or end of a paragraph does not leave the new break untracked or mark the original
+    /// paragraph by mistake.
+    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment, link_source: bool) -> Result<(Pos, Option<(usize, usize)>, bool, Pos)> {
+        // Decide structural from the fitted blocks and the real placeholder flag, so a copy that
+        // ends in an empty endpoint cannot make a plain merge look structural (#10131 review).
+        let fitted = fitted_fragment_blocks(frag, pos);
+        let structural = frag.includes_paragraph_boundary
+            && structural_heading(self, &fitted, frag.trailing_endpoint_is_placeholder);
         let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
         let at_start = pos.off == 0;
         let at_end = pos.off >= target_len;
+        let split_middle = !at_start && !at_end;
+        // #10131 review 4903013903: a heading+table paste at the end of the last paragraph
+        // creates its own caret paragraph. Its mark is new and must be tracked, while an existing
+        // paragraph after the table must stay untracked. Check before the insertion moves blocks.
+        let first_inserted = if at_start { pos.path.last() } else { pos.path.last() + 1 };
+        // The block that was at `first_inserted` shifts to the caret index after the table, so a
+        // paragraph there means the caret paragraph already existed and must stay untracked.
+        let table_caret_existed = self.para(pos.story, &pos.path.with_last(first_inserted)).is_some();
         // A fragment that ends in a table reports the paragraph *after* the table as its caret.
-        // That paragraph can be the destination's original paragraph, so its mark must stay out
-        // of the inserted-break range; only the pasted blocks own new marks.
+        // Derive this from the effective (fitted, placeholder-dropped) blocks, not the raw tail.
         let ends_with_table = fragment_ends_with_table_at(frag, pos);
-        // Pasting at the end of the last paragraph makes the paragraph after the table, so its
-        // mark is new and belongs in the bounds. An existing following paragraph stays out.
-        let creates_tail = ends_with_table && !at_start && at_end && self.para(pos.story, &pos.path.with_last(pos.path.last() + 1)).is_none();
-        let end = self.insert_fragment(pos, frag)?;
+        let end = if link_source { self.insert_fragment_linked(pos, frag)? } else { self.insert_fragment(pos, frag)? };
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
             let to = if ends_with_table {
-                end.path.last() + usize::from(creates_tail)
+                // A mid-paragraph paste splits the destination: the right half after the table
+                // already exists and still carries the original mark, so it must stay outside
+                // the bound. Only the end-of-paragraph case with no following paragraph creates
+                // a fresh caret paragraph whose mark needs tracking.
+                end.path.last() + usize::from(!table_caret_existed && at_end)
             } else if at_start || at_end {
                 end.path.last() + 1
             } else {
@@ -3741,9 +3750,26 @@ impl Document {
         } else {
             None
         };
-        Ok((end, breaks, structural))
+        // #10131 review 4904552775: the returned `end` of a mid-paragraph structural paste under
+        // Track Changes is the *right half's* start — the exclusive bound for the inserted marks —
+        // not a caret after the pasted heading. Return that caret separately so Paste All puts its
+        // next item after the heading in both tracked and untracked mode. A fragment ending in a
+        // table already reports its caret in `end`, so it stays unchanged.
+        let caret = if structural && split_middle && self.settings.track_changes && !ends_with_table
+            && end.story == pos.story && end.path.parent() == pos.path.parent()
+        {
+            let last = end.path.last().saturating_sub(1);
+            let path = pos.path.with_last(last);
+            let off = self.para(pos.story, &path).map_or(0, Paragraph::len);
+            Pos { story: pos.story, path, off }
+        } else {
+            end.clone()
+        };
+        Ok((end, breaks, structural, caret))
     }
 
+
+    #[cfg(test)]
     fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
@@ -3911,8 +3937,14 @@ impl Document {
         }
         let story = pos.story;
         let target_len = self.para(story, &pos.path).map_or(0, Paragraph::len);
+        // #10131 review 4904552707: this structural path bypasses the `split_off` validation
+        // the ordinary merge takes, so an offset past the destination paragraph used to succeed.
+        // An offset exactly at the end (including 6 for a six-character paragraph) stays valid.
+        if pos.off > target_len {
+            return Err(crate::DocError::BadOffset(pos.off));
+        }
         let at_start = pos.off == 0;
-        let at_end = pos.off >= target_len;
+        let at_end = pos.off == target_len;
         let split_middle = !at_start && !at_end;
         let mut idx = if at_start {
             pos.path.last()
@@ -4026,7 +4058,24 @@ fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
             // here; excluding all object-only paragraphs dropped standalone Heading2 copies.
             let resolved = doc.styles.resolve_para(&p.props);
             let style = resolved.style.to_ascii_lowercase();
-            if !style.starts_with("toc") && resolved.outline_level.is_some_and(|l| l < 9) {
+            // Navigation excludes TOC entries by either id or localized display name. A copied
+            // entry whose style keeps a non-TOC id (because TOC3 was already taken) must not
+            // count as a heading just because it carries an outline level (#10131 review).
+            // Include Word's built-in Chinese TOC names (`目录 1`..`目录 9`, `目录标题`) that
+            // Navigation also excludes; a custom style such as `产品目录` stays a real heading
+            // (#10131 review 4907467460).
+            let named_toc = doc.styles.get(&resolved.style).is_some_and(|st| {
+                let name = st.name.trim();
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("toc")
+                    || (name.starts_with("目录")
+                        && (name == "目录标题"
+                            || {
+                                let suffix = name["目录".len()..].trim();
+                                suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit() && suffix.as_bytes()[0] != b'0'
+                            }))
+            });
+            if !style.starts_with("toc") && !named_toc && resolved.outline_level.is_some_and(|l| l < 9) {
                 found = true;
             }
         });
