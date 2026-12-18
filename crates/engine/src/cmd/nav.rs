@@ -445,7 +445,16 @@ fn section_selection_focus(s: &Session, path: &Path, blocks: usize, fallback: Po
     }
     let mut last = Path(path.parent().to_vec());
     last.0.push((path.last() + blocks - 1) as u32);
-    last_para_in_block(s, &last).unwrap_or(fallback)
+    // A table with no rows (or empty cells) has no paragraph position, so `last_para_in_block`
+    // returns None. Falling back to `fallback` (the next heading's start) would copy an empty
+    // paragraph with the peer heading's style into the clipboard fragment (#10131 review,
+    // finding 4841100624). Use the table block's own end position instead: the clipboard fragment
+    // ends at the table, not at the next heading.
+    if let Some(p) = last_para_in_block(s, &last) {
+        return p;
+    }
+    let off = s.doc.clamp(&Pos { story: StoryRef::Body, path: last.clone(), off: usize::MAX }).off;
+    Pos { story: StoryRef::Body, path: last, off }
 }
 
 /// A section is a stream selection, not whatever cell or column selection was active when the
@@ -511,16 +520,37 @@ fn clipboard_section(s: &mut Session, v: &Value, copy: bool) -> CmdResult {
         check_section_deletion(s, &container, path.last(), path.last() + blocks, "cutting")?;
     }
     let focus = section_selection_focus(s, &path, blocks, focus);
-    // `copy_section` uses these endpoints directly. Do not move the selection until the export
-    // succeeds, or a failed HTML/RTF conversion would leave a new selection behind.
-    let mut r = copy_section(s, &anchor, &focus)?;
-    set_section_selection(s, &anchor, &focus);
+    // For Cut: stage the clipboard/history update so a rejected cut (dispatcher protection
+    // check or delete failure) does not leave the rejected section in the clipboard (#10131
+    // review, finding 4841100656). Save the current clipboard state, do the copy+delete, and
+    // only commit the clipboard if the delete succeeds.
     if !copy {
-        delete_section_blocks(s, &path, blocks)?;
+        let saved_clipboard = s.clipboard.clone();
+        let saved_text = s.clipboard_text.clone();
+        let saved_styles = s.clipboard_styles.clone();
+        let saved_numbering = s.clipboard_numbering.clone();
+        let saved_history_len = s.clip_history.len();
+        let mut r = copy_section(s, &anchor, &focus)?;
+        set_section_selection(s, &anchor, &focus);
+        if let Err(e) = delete_section_blocks(s, &path, blocks) {
+            // Restore the clipboard/history to the pre-cut state.
+            s.clipboard = saved_clipboard;
+            s.clipboard_text = saved_text;
+            s.clipboard_styles = saved_styles;
+            s.clipboard_numbering = saved_numbering;
+            s.clip_history.truncate(saved_history_len);
+            return Err(e);
+        }
+        r["path"] = json!(path.0);
+        r["blocks"] = json!(blocks);
+        Ok(r)
+    } else {
+        let mut r = copy_section(s, &anchor, &focus)?;
+        set_section_selection(s, &anchor, &focus);
+        r["path"] = json!(path.0);
+        r["blocks"] = json!(blocks);
+        Ok(r)
     }
-    r["path"] = json!(path.0);
-    r["blocks"] = json!(blocks);
-    Ok(r)
 }
 
 /// Whether a marker paragraph at `p` lies in one of the whole blocks `[first, end)` of
@@ -1199,6 +1229,23 @@ fn section_end(s: &Session, path: &Path) -> Result<usize, CmdError> {
     for i in first + 1..container.len() {
         let mut p = Path(path.parent().to_vec());
         p.0.push(i as u32);
+        // A table-cell heading at the same or a shallower level ends the section in the outline
+        // just like a body heading does (#10131 review, finding 4843681801). `collect_step_headings`
+        // already recurses into tables, so `section_end` must too, or step/demote would include
+        // cell headings that the outline never counted as part of the section.
+        if let Some(Block::Table(t)) = s.doc.block(StoryRef::Body, &p) {
+            for (row, r) in t.rows.iter().enumerate() {
+                for (col, c) in r.cells.iter().enumerate() {
+                    for block in 0..c.blocks.len() {
+                        let mut cp = p.clone();
+                        cp.0.extend([row as u32, col as u32, block as u32]);
+                        if level(s, &cp).is_some_and(|n| n <= l) {
+                            return Ok(i);
+                        }
+                    }
+                }
+            }
+        }
         if level(s, &p).is_some_and(|n| n <= l) {
             return Ok(i);
         }

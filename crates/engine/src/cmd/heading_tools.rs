@@ -555,11 +555,15 @@ fn skip_para(s: &Session, path: &Path, field_paths: &BTreeSet<Path>) -> bool {
 /// character keeps its original byte offset so cleanup deletes the right span.
 fn live_prefix(s: &Session, p: &wordcraft_doc::Paragraph) -> Option<(Prefix, usize, usize)> {
     let mut live = String::new();
+    let mut visible = String::new();
     let mut bookmark_bytes = 0usize;
     // `ends[live byte offset]` is the original byte offset immediately after that live byte.
     // A char boundary must keep the value written by the previous char: the next live char may
     // start later in the original text when tracked-deleted text sits between them.
     let mut ends = vec![0usize];
+    // `visible_ends[visible byte offset]` maps visible-string offsets back to live-string
+    // offsets, so a prefix found in `visible` can be mapped to the original text via `ends`.
+    let mut visible_ends = vec![0usize];
     for (range, props) in p.run_ranges() {
         if props.del.is_some() {
             continue;
@@ -579,8 +583,15 @@ fn live_prefix(s: &Session, p: &wordcraft_doc::Paragraph) -> Option<(Prefix, usi
             // deletion endpoint still maps to the original text, but the whole-paragraph suffix
             // guard must not read it as surviving content: `1.1 ` + only an empty bookmark keeps
             // its number and its bookmark, while `1.1 Scope` is still cleaned (#10126 review).
-            if matches!(p.object_at(start + at), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })) {
+            let is_bookmark = matches!(p.object_at(start + at), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }));
+            if is_bookmark {
                 bookmark_bytes += ch.len_utf8();
+            } else {
+                // Build a visible string without bookmark markers so `parse_prefix` can find the
+                // prefix: a bookmark at byte zero of `1.1 Scope` inserts U+FFFC before `1`,
+                // which `parse_prefix` cannot skip (#10126 review, finding 4855555221).
+                visible.push(ch);
+                visible_ends.push(live.len());
             }
             ends.resize(live.len() + 1, 0);
             for k in 1..ch.len_utf8() {
@@ -589,8 +600,11 @@ fn live_prefix(s: &Session, p: &wordcraft_doc::Paragraph) -> Option<(Prefix, usi
             ends[live.len()] = start + at + ch.len_utf8();
         }
     }
-    let prefix = parse_prefix(&live)?;
-    let end = ends.get(prefix.bytes).copied().unwrap_or(p.text.len());
+    // Parse the prefix from the visible string (no bookmark markers), then map its byte length
+    // back to the live string via `visible_ends`, then to the original text via `ends`.
+    let prefix = parse_prefix(&visible)?;
+    let live_end = *visible_ends.get(prefix.bytes).unwrap_or(&live.len());
+    let end = ends.get(live_end).copied().unwrap_or(p.text.len());
     Some((prefix, end, live.len() - bookmark_bytes))
 }
 
