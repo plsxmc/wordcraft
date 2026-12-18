@@ -683,12 +683,18 @@ fn style_chain_is_body_text(s: &Session, id: &str) -> bool {
 fn heading_style_id(s: &Session, level: u8) -> Option<String> {
     // A style whose name says "Heading 4" but whose resolved outline is empty is not a heading
     // in this document: applying it would report a new heading the navigation pane cannot show.
+    // Pre-build a resolved-level index once so the fallback scan does not call `resolve_para`
+    // (a linear style-ID lookup) for every style on every level (#10126 review, finding 4854341180).
+    let resolved_levels: std::collections::HashMap<&str, Option<u8>> = s.doc.styles.styles
+        .iter()
+        .map(|st| (st.id.as_str(), resolved_level(s, &st.id)))
+        .collect();
     let eligible = |st: &wordcraft_doc::Style| {
         // A customized TOC style may carry an outline level, but it is never a valid heading
         // target: assigning it would make Clean Manual Numbering skip the paragraph (#10126 review).
         st.kind == StyleKind::Paragraph
             && !is_toc_style(&st.id, &st.name)
-            && resolved_level(s, &st.id) == Some(level)
+            && resolved_levels.get(st.id.as_str()).copied().flatten() == Some(level)
     };
     let builtin = format!("Heading{level}");
     if s.doc.styles.get(&builtin).is_some_and(&eligible) {
