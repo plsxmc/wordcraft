@@ -367,6 +367,9 @@ fn built_in_styles_grey_out_delete_in_the_styles_pane() {
     fn delete_is_disabled(style: &str) -> bool {
         let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
         app.run("styles.create", serde_json::json!({"name": "Callout"})).unwrap();
+        // The pane now defaults to the InUse filter (#10124); this test inspects built-in styles
+        // that the fixture never directly uses, so show all of them.
+        app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
         // Fonts take effect the frame after they are set, so the first frame only installs them.
         let mut fonts = false;
         let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
@@ -838,7 +841,10 @@ fn headings_show_their_list_numbers() {
 fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     use egui_kittest::kittest::Queryable;
 
-    let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    // The pane now defaults to the InUse filter (#10124); the built-in Heading 1 this test
+    // right-clicks is not directly used by the fixture, so show all styles.
+    app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
     let mut fonts = false;
     let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
         |ui, app: &mut crate::WordApp| {
@@ -886,4 +892,24 @@ fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     h.get_by_label("Heading 1").click();
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
+}
+
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_tabs_switch_the_shown_view() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = crate::WordApp::new(
+        wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Chapter\n\nBody")),
+        crate::Services::default(),
+    );
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "results".into();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, "results");
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Headings").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, "headings", "clicking the Headings tab switches the pane");
 }
