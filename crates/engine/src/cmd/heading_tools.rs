@@ -558,52 +558,42 @@ fn live_prefix(s: &Session, p: &wordcraft_doc::Paragraph) -> Option<(Prefix, usi
     let mut visible = String::new();
     let mut bookmark_bytes = 0usize;
     // `ends[live byte offset]` is the original byte offset immediately after that live byte.
-    // A char boundary must keep the value written by the previous char: the next live char may
-    // start later in the original text when tracked-deleted text sits between them.
     let mut ends = vec![0usize];
-    // `visible_ends[visible byte offset]` maps visible-string offsets back to live-string
-    // offsets, so a prefix found in `visible` can be mapped to the original text via `ends`.
+    // `visible_ends[visible byte offset]` maps visible-string byte offsets back to live-string
+    // byte offsets, so a prefix found in `visible` can be mapped to the original text via `ends`.
     let mut visible_ends = vec![0usize];
     for (range, props) in p.run_ranges() {
         if props.del.is_some() {
             continue;
         }
-        // Hidden text (Show Hidden off) is not drawn by layout, so it must not count as evidence
-        // that a visible title survives the prefix cleanup (#10126 review, finding 4901418329).
-        // Resolve character formatting the way layout does: a character style can hide a run
-        // without a direct `hidden` flag (#10126 review, finding 4901569338).
         if s.doc.styles.resolve_char(p.props.style.as_deref(), &props).hidden {
             continue;
         }
         let start = range.start;
         for (at, ch) in p.text[range].char_indices() {
-            let byte_start = live.len();
+            let byte_start_live = live.len();
             live.push(ch);
-            // A bookmark is a U+FFFC anchor with no glyphs. Its bytes occupy `ends`/`live` so the
-            // deletion endpoint still maps to the original text, but the whole-paragraph suffix
-            // guard must not read it as surviving content: `1.1 ` + only an empty bookmark keeps
-            // its number and its bookmark, while `1.1 Scope` is still cleaned (#10126 review).
             let is_bookmark = matches!(p.object_at(start + at), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }));
             if is_bookmark {
                 bookmark_bytes += ch.len_utf8();
             } else {
-                // Build a visible string without bookmark markers so `parse_prefix` can find the
-                // prefix: a bookmark at byte zero of `1.1 Scope` inserts U+FFFC before `1`,
-                // which `parse_prefix` cannot skip (#10126 review, finding 4855555221).
+                let byte_start_vis = visible.len();
                 visible.push(ch);
-                visible_ends.push(live.len());
+                visible_ends.resize(visible.len() + 1, byte_start_live);
+                for k in 1..ch.len_utf8() {
+                    visible_ends[byte_start_vis + k] = byte_start_live + k;
+                }
+                visible_ends[visible.len()] = live.len();
             }
             ends.resize(live.len() + 1, 0);
             for k in 1..ch.len_utf8() {
-                ends[byte_start + k] = start + at + k;
+                ends[byte_start_live + k] = start + at + k;
             }
             ends[live.len()] = start + at + ch.len_utf8();
         }
     }
-    // Parse the prefix from the visible string (no bookmark markers), then map its byte length
-    // back to the live string via `visible_ends`, then to the original text via `ends`.
     let prefix = parse_prefix(&visible)?;
-    let live_end = *visible_ends.get(prefix.bytes).unwrap_or(&live.len());
+    let live_end = visible_ends.get(prefix.bytes).copied().unwrap_or(live.len());
     let end = ends.get(live_end).copied().unwrap_or(p.text.len());
     Some((prefix, end, live.len() - bookmark_bytes))
 }
