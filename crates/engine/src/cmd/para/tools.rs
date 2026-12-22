@@ -50,6 +50,15 @@ fn check_target_edits(s: &mut Session, story: StoryRef, paths: &[Path]) -> Resul
 
 /// The paragraphs a command runs over, in document order, and the story they are in.
 fn targets(s: &Session) -> Result<(StoryRef, Vec<Path>), CmdError> {
+    // `tools.selectAllTables` stores its real targets in `column.segments` as disjoint table-cell
+    // paragraphs, some in other stories. Treating that selection as one live stream would include
+    // an ordinary paragraph between the tables and delete its leading spaces. These helpers have
+    // no story-aware target representation, so refuse that unsupported selection instead of
+    // silently editing the wrong text; explicit `scope: "all"` clears the block in `scope_all`
+    // and keeps working (#10127 full-review finding 6316998207, outside-diff).
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        return Err(CmdError::Failed("this command does not support a Select All Tables selection; use scope all".into()));
+    }
     let (a, b) = s.sel.ordered();
     let paths = s.doc.para_paths_in(&a, &b);
     if paths.is_empty() {
@@ -199,12 +208,15 @@ fn live_leading_spaces(para: &wordcraft_doc::Paragraph) -> Vec<usize> {
 /// `para.trimLeadingSpaces`: delete the spaces at the start of each selected paragraph.
 pub(super) fn trim_leading(s: &mut Session, v: &Value) -> CmdResult {
     scope_all(s, v)?;
-    let (story, paths) = targets(s)?;
-    check_target_edits(s, story, &paths)?;
-    for path in paths {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    // #10131 review: Select All Instances stores its targets in `column.segments`; honour
+    // them so every instance is processed, not only the first live selection.
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        return Err(CmdError::Failed("this command does not support a Select All Tables selection; use scope all".into()));
+    }
+    for pos in crate::cmd::selected_positions(s) {
+        let Some(para) = s.doc.para(pos.story, &pos.path) else { continue };
         let n = leading_spaces(para);
-        apply_deletions(s, story, &path, vec![(0, n)])?;
+        apply_deletions(s, pos.story, &pos.path, vec![(0, n)])?;
     }
     sel_result(s)
 }
@@ -214,10 +226,13 @@ pub(super) fn trim_leading(s: &mut Session, v: &Value) -> CmdResult {
 /// Leading spaces stay (that is `para.trimLeadingSpaces`).
 pub(super) fn remove_extra_spaces(s: &mut Session, v: &Value) -> CmdResult {
     scope_all(s, v)?;
-    let (story, paths) = targets(s)?;
-    check_target_edits(s, story, &paths)?;
-    for path in paths {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    // #10131 review: Select All Instances stores its targets in `column.segments`; honour
+    // them so every instance is processed, not only the first live selection.
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        return Err(CmdError::Failed("this command does not support a Select All Tables selection; use scope all".into()));
+    }
+    for pos in crate::cmd::selected_positions(s) {
+        let Some(para) = s.doc.para(pos.story, &pos.path) else { continue };
         // Runs of live spaces (deleted characters are skipped, as if absent). A run at the
         // paragraph's start stays; a run inside the text collapses to its last space, and one
         // that reaches the paragraph's end to its first.
@@ -238,7 +253,7 @@ pub(super) fn remove_extra_spaces(s: &mut Session, v: &Value) -> CmdResult {
         if !leading && run.len() > 1 {
             runs.extend(run[1..].iter().map(|&a| (a, a + 1)));
         }
-        apply_deletions(s, story, &path, runs)?;
+        apply_deletions(s, pos.story, &pos.path, runs)?;
     }
     sel_result(s)
 }
