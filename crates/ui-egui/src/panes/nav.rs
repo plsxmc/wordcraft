@@ -577,10 +577,15 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         // without depending on level, generated numbering or equal-heading order (#10132 re-review).
         let shifts_paths = matches!(picked, "nav.cut" | "nav.remove" | "nav.move");
         let collapsed = shifts_paths.then(|| collapsed_block_ptrs(app));
-        if app.run(picked, json!({"path": path.0})).is_ok()
-            && let Some(collapsed) = collapsed
-        {
-            remap_collapsed_after_edit(app, &collapsed);
+        // A refused section command (Track Changes on, a bookmark/field/control split by the
+        // boundary) must say why on the status line instead of looking like a dead menu item.
+        match app.run(picked, json!({"path": path.0})) {
+            Ok(_) => {
+                if let Some(collapsed) = collapsed {
+                    remap_collapsed_after_edit(app, &collapsed);
+                }
+            }
+            Err(e) => app.status(e),
         }
         app.canvas.focus_page(ctx);
     }
@@ -1238,5 +1243,46 @@ mod tests {
         assert!(super::held_secondary_press(&app, &ctx, 2).is_none(), "focus loss invalidates the stored base");
         ctx.input_mut(|i| i.events = vec![btn(a, false)]);
         assert_eq!(super::held_secondary_press(&app, &ctx, 0), Some(a), "an uninterrupted release may still borrow it");
+    }
+
+    /// Clicking "Delete Section" in the heading's context menu must actually remove the section.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clicking_delete_section_in_the_heading_menu_removes_the_section() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        assert_eq!(h.state().session.doc.body.len(), 3, "the outline has three paragraphs");
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        let item = h.get_by_label("Delete Section");
+        item.click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.doc.body.len(), 1, "the Parent section (Parent + Child) must be removed");
+    }
+
+    /// A refused section command must explain itself on the status line rather than silently
+    /// doing nothing (e.g. Delete Section while Track Changes is on).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_refused_delete_section_explains_itself_on_the_status_line() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        app.session.doc.settings.track_changes = true;
+        let mut h = nav_harness(app);
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Delete Section").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.doc.body.len(), 3, "the refused delete must not change the document");
+        assert!(
+            h.state().status.as_ref().is_some_and(|s| s.text.contains("Track Changes")),
+            "the status line must say why Delete Section was refused: {:?}",
+            h.state().status.as_ref().map(|s| s.text.as_str())
+        );
     }
 }
