@@ -5151,6 +5151,50 @@ fn selection_rects_cover_range() {
 }
 
 #[test]
+fn selection_rects_do_not_apply_a_cross_story_offset() {
+    // Body/[0]/0 and Part(header)/[0]/4 can share a path but are different paragraphs. The
+    // single-paragraph fast path must not treat them as one and paint the header offset onto the
+    // body; `paths_between` returns no paths for a cross-story range (#10127 finding 4899408504).
+    // Use DIFFERENT offsets so the old guard (path + paragraph exists, no story check) would take
+    // the fast path and highlight body text 0..4 - the assertion then distinguishes the corrected
+    // guard from that previous one (review nitpick).
+    crate::test_fonts();
+    let mut d = Document::from_text("Body paragraph");
+    let hp = wordcraft_doc::Paragraph::with_text("Header paragraph", Default::default());
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    d.last_section.headers.default = Some(id);
+    let l = lay(&d);
+    let a = Pos { story: StoryRef::Body, path: Path::top(0), off: 0 };
+    let b = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 4 };
+    // Different stories share the path but still have no common paragraph range.
+    assert_eq!(d.paths_between(&a, &b), Vec::<Path>::new());
+    assert!(l.selection_rects(&d, &a, &b, 0).is_empty(),
+        "a cross-story range must not paint a highlight");
+}
+
+#[test]
+fn single_paragraph_selection_rects_keep_the_table_cell_highlight() {
+    // Both endpoints in one table-cell paragraph must still paint that paragraph's text
+    // highlight. The single-paragraph fast path in `selection_rects` skips `paths_between`
+    // (which would enumerate the whole table) but must return the same rectangles (#10127).
+    crate::test_fonts();
+    let mut d = Document::from_text("before\nafter");
+    let mut t = Table::new(2, 3, 468.0);
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell text", Default::default()))];
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let cell_path = Path(vec![1, 0, 1, 0]);
+    // Precondition: the whole cell segment is one paragraph (off 0 .. len), like selectAllTables.
+    assert!(d.para(StoryRef::Body, &cell_path).is_some());
+    let len = d.para(StoryRef::Body, &cell_path).unwrap().len();
+    let a = Pos { story: StoryRef::Body, path: cell_path.clone(), off: 0 };
+    let b = Pos { story: StoryRef::Body, path: cell_path, off: len };
+    let fast = l.selection_rects(&d, &a, &b, 0);
+    assert!(!fast.is_empty(), "the cell's own text is highlighted");
+    assert!(fast.iter().any(|(_, r)| r.w > 20.0), "a real text highlight is painted");
+}
+
+#[test]
 fn column_segments_take_the_same_x_range_on_every_line() {
     crate::test_fonts();
     let d = Document::from_text("abcdef\nabcdef\nab");
@@ -5175,14 +5219,15 @@ fn display_has_glyphs_and_marks() {
     let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions { marks: true, ..Default::default() });
     assert!(items.iter().any(|i| matches!(i, display::Draw::Glyphs { .. })));
     assert!(items.iter().any(|i| matches!(i, display::Draw::Line { .. })));
-    assert!(items.iter().any(|i| matches!(i, display::Draw::Mark { ch: '¶', .. })));
+    assert!(items.iter().any(|i| matches!(i, display::Draw::Mark { ch: '↵', .. })));
     assert!(items.iter().any(|i| matches!(i, display::Draw::Mark { ch: '→', .. })));
 }
 
 #[test]
-fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
+fn a_paragraph_mark_is_a_fixed_grey_arrow_not_its_paragraphs_font() {
     crate::test_fonts();
-    // Each paragraph's text and mark share a font, weight and slant: the ¶ is drawn as its text is.
+    // Body text keeps each paragraph's own font, weight and slant, but the ↵ is a fixed
+    // non-printing mark: it must not morph into a different shape per paragraph (as in Word).
     let mut d = Document::from_text("Serif\nSans");
     for (i, font) in ["Source Serif 4", "Source Sans 3"].into_iter().enumerate() {
         let len = if i == 0 { 5 } else { 4 };
@@ -5206,37 +5251,37 @@ fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
     let marks: Vec<Option<(u32, bool, bool)>> = items
         .iter()
         .filter_map(|i| match i {
-            display::Draw::Mark { ch: '¶', font, .. } => Some(font.map(|f| (f.face.id(), f.synth_bold, f.synth_italic))),
+            display::Draw::Mark { ch: '↵', font, .. } => Some(font.map(|f| (f.face.id(), f.synth_bold, f.synth_italic))),
             _ => None,
         })
         .collect();
     assert_eq!(text.len(), 2, "one glyph run per paragraph: {text:?}");
     assert_ne!(text[0].0, text[1].0, "the two paragraphs are in different faces");
-    assert_eq!(marks, [Some(text[0]), Some(text[1])], "each ¶ in its paragraph's face");
+    assert_eq!(marks, [None, None], "each ↵ uses the fixed mark face, not its paragraph's font");
 }
 
 #[test]
-fn a_reformatted_empty_paragraphs_pilcrow_takes_its_new_font_in_a_warm_layout() {
+fn a_paragraph_mark_keeps_the_fixed_face_when_the_paragraph_font_changes() {
     crate::test_fonts();
-    // Select all of "A", "", "B" and change the font: the empty paragraph's ¶ changes with it,
-    // even when the layout cache still holds the paragraph from before.
+    // Select all of "A", "", "B" and change the font: every ↵ stays on the fixed mark face,
+    // whether the layout is warm or cold — its shape must never depend on the paragraph's font.
     let mut d = Document::from_text("A\n\nB");
     let opts = display::DisplayOptions { marks: true, ..Default::default() };
-    let pilcrows = |d: &Document, l: &DocLayout| -> Vec<Option<u32>> {
+    let marks = |d: &Document, l: &DocLayout| -> Vec<Option<u32>> {
         display::page_display(d, &l.pages[0], &opts)
             .iter()
             .filter_map(|i| match i {
-                display::Draw::Mark { ch: '¶', font, .. } => Some(font.map(|f| f.face.id())),
+                display::Draw::Mark { ch: '↵', font, .. } => Some(font.map(|f| f.face.id())),
                 _ => None,
             })
             .collect()
     };
     let mut cache = LayoutCache::new();
-    let before = pilcrows(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
+    let before = marks(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
     d.format_range(&Pos::body(0, 0), &Pos::body(2, 1), &|c| c.font = Some("Source Serif 4".into())).unwrap();
-    let warm = pilcrows(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
-    let fresh = pilcrows(&d, &lay(&d));
-    assert_ne!(before[1], fresh[1], "the new font changes the empty paragraph's ¶: {before:?} {fresh:?}");
+    let warm = marks(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
+    let fresh = marks(&d, &lay(&d));
+    assert_eq!(before, [None, None, None], "all ↵ use the fixed mark face: {before:?}");
     assert_eq!(warm, fresh, "a warm layout draws the marks as a fresh one does");
 }
 
@@ -5256,7 +5301,7 @@ fn a_tracked_paragraph_mark_shows_in_its_authors_colour() {
     let marks = |markup: bool| -> Vec<Option<wordcraft_doc::props::Rgb>> {
         display::page_display(&d, &l.pages[0], &display::DisplayOptions { marks: true, markup, ..Default::default() })
             .into_iter()
-            .filter_map(|i| if let display::Draw::Mark { ch: '¶', color, .. } = i { Some(color) } else { None })
+            .filter_map(|i| if let display::Draw::Mark { ch: '↵', color, .. } = i { Some(color) } else { None })
             .collect()
     };
     assert_eq!(marks(true), [Some(display::revision_color(0)), None]);
@@ -5303,7 +5348,7 @@ fn section_breaks_show_with_formatting_marks() {
         let l = lay(d);
         let items = display::page_display(d, &l.pages[0], &display::DisplayOptions { marks, ..Default::default() });
         let texts = items.iter().filter_map(|i| if let display::Draw::MarkText { text, .. } = i { Some(text.clone()) } else { None }).collect();
-        let pilcrows = items.iter().filter(|i| matches!(i, display::Draw::Mark { ch: '¶', .. })).count();
+        let pilcrows = items.iter().filter(|i| matches!(i, display::Draw::Mark { ch: '↵', .. })).count();
         (texts, pilcrows)
     };
     let d = doc(SectionStart::Continuous);
@@ -5887,7 +5932,7 @@ fn paragraph_marks_sit_past_text_running_the_other_way() {
         .collect();
     let marks: Vec<(f32, f32)> = display::page_display(&d, &l.pages[0], &display::DisplayOptions { marks: true, ..Default::default() })
         .into_iter()
-        .filter_map(|i| if let display::Draw::Mark { ch: '¶', x, size, .. } = i { Some((x, size)) } else { None })
+        .filter_map(|i| if let display::Draw::Mark { ch: '↵', x, size, .. } = i { Some((x, size)) } else { None })
         .collect();
     assert_eq!((extents.len(), marks.len()), (2, 2));
     let ((ltr_x, _), (rtl_x, size)) = (marks[0], marks[1]);

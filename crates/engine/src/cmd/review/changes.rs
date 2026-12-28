@@ -93,11 +93,57 @@ fn resolve_para(
         if sectioned {
             s.doc.remove_section_break(path.last());
         }
+        // #10131 review 4903013920: an empty paragraph inside a content-locked control can be
+        // taken by `remove_empty_para` before the table-boundary branch below. Preflight the
+        // whole paragraph, mark included, so a locked control cannot be edited that way.
+        if s.doc.para(story, path).is_some_and(|p| p.is_empty()) {
+            let end = s.doc.para(story, path).map_or(0, |p| p.len());
+            crate::cmd::controls::check_delete(s,
+                &Pos { story, path: path.clone(), off: 0 },
+                &Pos { story, path: path.clone(), off: end })?;
+        }
         if crate::cmd::remove_empty_para(s, story, path)? {
             return Ok(Some(0));
         }
         if crate::cmd::join_next_para(s, story, path)? {
             return Ok(Some(prefix_len));
+        }
+        // #10131 review finding 4902316883: a structural heading pasted immediately before an
+        // existing table is an empty paragraph with an inserted mark once its text is rejected.
+        // Both helpers above need a following *paragraph* and refuse at a table, so the mark was
+        // merely cleared and an untracked heading was left behind. Remove the block outright,
+        // except when the previous block is also a table: that separator must survive (#5667).
+        if ins.is_some()
+            && !accept
+            // #10131 review 4903013918: a heading inside a cell, immediately before a nested
+            // table, is the same shape and must be removed too.
+            && (path.0.len() == 1 || path.cell().is_some())
+            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none())
+            && matches!(
+                s.doc.block(story, &path.with_last(path.last().saturating_add(1))),
+                Some(wordcraft_doc::Block::Table(_))
+            )
+            && !path.last().checked_sub(1).is_some_and(|i| {
+                matches!(s.doc.block(story, &path.with_last(i)), Some(wordcraft_doc::Block::Table(_)))
+            })
+        {
+            // #10131 review 4903013920: the paragraph may sit inside a content control whose
+            // markers are in other paragraphs. Preflight the whole paragraph, mark included,
+            // before removing it; document protection being off is not permission to edit a
+            // content-locked control.
+            let next = path.with_last(path.last().saturating_add(1));
+            let end = if s.doc.block(story, &next).is_some() {
+                Pos { story, path: next, off: 0 }
+            } else {
+                Pos { story, path: path.clone(), off: s.doc.para(story, path).map_or(0, |p| p.len()) }
+            };
+            crate::cmd::controls::check_delete(s, &Pos { story, path: path.clone(), off: 0 }, &end)?;
+            // The enclosing table/row/cell ControlWrap locks are not in `control_ranges`.
+            if enclosing_table_content_locked(s, story, path) {
+                return Err(CmdError::Failed("The contents of this content control can't be edited.".into()));
+            }
+            s.doc.remove_block(story, path)?;
+            return Ok(Some(0));
         }
     }
     let para = s.doc.para_mut(story, path)?;
@@ -105,6 +151,29 @@ fn resolve_para(
     para.mark.del = None;
     para.touch();
     Ok(None)
+}
+
+/// Whether an enclosing table, row or cell `ControlWrap` is content-locked (its `lock` forbids
+/// editing). `control_ranges` only walks paragraph-level control markers; the locks carried on
+/// the table wrappers around a cell paragraph must be checked before removing its block
+/// (#10131 review).
+fn enclosing_table_content_locked(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
+    let mut p = path.clone();
+    loop {
+        let Some((tp, row, col)) = p.cell() else { break };
+        let Some(t) = s.doc.table(story, &tp) else { break };
+        let locked = |w: &wordcraft_doc::ControlWrap| w.open.iter().any(|c| !c.lock.can_edit());
+        if locked(&t.controls) {
+            return true;
+        }
+        if let Some(r) = t.rows.get(row)
+            && (locked(&r.controls) || r.cells.get(col).is_some_and(|c| locked(&c.controls)))
+        {
+            return true;
+        }
+        p = tp;
+    }
+    false
 }
 
 /// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
@@ -119,6 +188,9 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
     let Some(container) = s.doc.container(story, path) else { return Ok(false) };
     if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
         return Ok(false);
+    }
+    if enclosing_table_content_locked(s, story, path) {
+        return Err(CmdError::Failed("The contents of this content control can't be edited.".into()));
     }
     s.doc.remove_block(story, path)?;
     Ok(true)
@@ -369,6 +441,29 @@ fn resolved_offset(s: &Session, end: &Pos, resolution: Resolution<'_>) -> usize 
     end.off - removed
 }
 
+/// After rejecting a paragraph at index 0 of a table cell, the following nested table slides
+/// into index 0. `saturating_sub(1)` then names that table, and `Document::clamp` moves the caret
+/// to the preceding paragraph *outside* the cell (#10131 review 4907467508). When no preceding
+/// sibling exists, pick an explicit text boundary inside the same cell instead. Only cell paths
+/// (a parent whose length is a nonzero multiple of three) at index 0 are redirected; nonzero
+/// indices keep the caller's preceding-paragraph behaviour.
+fn removed_first_cell_boundary(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<Pos> {
+    if path.last() != 0 {
+        return None;
+    }
+    let parent = path.parent();
+    if parent.is_empty() || !parent.len().is_multiple_of(3) {
+        return None;
+    }
+    let all = doc.para_paths(story);
+    // Prefer a direct paragraph of the cell; only fall back to one nested inside it.
+    let inside = all
+        .iter()
+        .find(|p| p.0.len() == parent.len() + 1 && p.0.starts_with(parent))
+        .or_else(|| all.iter().find(|p| p.0.len() > parent.len() && p.0.starts_with(parent)))?;
+    Some(Pos { story, path: (*inside).clone(), off: 0 })
+}
+
 /// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
 /// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
 fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
@@ -390,7 +485,40 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             }
             end.path = dest;
         } else if &end.path == path {
-            *offset = (*offset).min(prefix_len);
+            // #10131 review 6318723012: an inserted paragraph immediately before a table is
+            // removed rather than joined, so this path now names the table. Leaving the caret
+            // there makes final clamping jump to the start of the *previous* paragraph. Move it
+            // explicitly to that paragraph's end instead; a joined paragraph keeps prefix_len.
+            if s.doc.para(story, path).is_none()
+                && s.doc.block(story, path).is_some_and(|b| matches!(b, wordcraft_doc::Block::Table(_)))
+            {
+                // #10131 review 4907467508: at a cell's first block, saturating_sub(1) keeps the
+                // nested table's path, so clamping would jump outside the cell. Use a real text
+                // boundary inside it; nonzero indices still use the preceding paragraph's end.
+                if let Some(boundary) = removed_first_cell_boundary(&s.doc, story, path) {
+                    end.path = boundary.path;
+                    *offset = boundary.off;
+                } else {
+                    let previous = path.with_last(path.last().saturating_sub(1));
+                    let end_off = s.doc.para(story, &previous).map_or(0, Paragraph::len);
+                    end.path = previous;
+                    *offset = end_off;
+                }
+            // A whole paragraph removed by the tracked change no longer exists (CodeRabbit on
+            // #10122). Endpoints that were on it belong to the end of the preceding paragraph,
+            // not to the table (or other follower) that shifts into its old path. A joined
+            // paragraph still exists, so its surviving prefix keeps the old clamping behavior.
+            } else if s.doc.para(story, path).is_none() && path.last() > 0 {
+                let prev = path.with_last(path.last() - 1);
+                if let Some(prev_para) = s.doc.para(story, &prev) {
+                    end.path = prev;
+                    *offset = prev_para.len();
+                } else {
+                    *offset = (*offset).min(prefix_len);
+                }
+            } else {
+                *offset = (*offset).min(prefix_len);
+            }
         } else {
             continue;
         }
@@ -1098,7 +1226,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
     let ranged = a != b;
-    let (a, b) = if a == b {
+    let (mut a, b) = if a == b {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
@@ -1134,13 +1262,39 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
+        let removed = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
+        // An emptied paragraph that went away whole before a table leaves the table at its path:
+        // the caret goes to the end of the paragraph before it, not the start of that one.
+        if removed == Some(0) && path == a.path && path.last() > 0 && s.doc.para(a.story, &path).is_none() {
+            let prev = path.with_last(path.last() - 1);
+            if let Some(p) = s.doc.para(a.story, &prev) {
+                a = Pos { story: a.story, path: prev, off: p.len() };
+            }
+        }
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
+    // #10131 review 6318723012: rejecting a caret inside an inserted paragraph immediately
+    // before a table removes that paragraph, leaving a table at its path. Put the caret on the
+    // previous paragraph's end instead of clamping it to that paragraph's start.
+    if s.doc.para(a.story, &a.path).is_none()
+        && s.doc.block(a.story, &a.path).is_some_and(|b| matches!(b, wordcraft_doc::Block::Table(_)))
+    {
+        // #10131 review 4907467508: rejecting the first block of a cell leaves a table at that
+        // path; use a text boundary inside the cell rather than clamping to the paragraph before
+        // the whole table (outside the cell). Nonzero indices keep the preceding paragraph.
+        if let Some(boundary) = removed_first_cell_boundary(&s.doc, a.story, &a.path) {
+            a = boundary;
+        } else {
+            let previous = a.path.with_last(a.path.last().saturating_sub(1));
+            if let Some(p) = s.doc.para(a.story, &previous) {
+                a = Pos { path: previous, off: p.len(), ..a };
+            }
+        }
+    }
     s.sel = Selection::caret(a);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }

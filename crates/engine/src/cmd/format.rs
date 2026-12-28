@@ -241,15 +241,19 @@ fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
     s.doc.parts.get(id).filter(|p| p.kind == PartKind::TextBox).map(|_| (s.doc.start_of(story), s.doc.end_of(story)))
 }
 
-/// The non-empty rows of a column selection, if one is active. Of whole cells, every paragraph:
-/// an empty one's mark takes the formatting.
+/// The rows of a column selection, if one is active. Of whole cells, every paragraph: an empty
+/// one's mark takes the formatting. `tools.selectAllTables` keeps one segment per table-cell
+/// paragraph across several tables/stories: a collapsed segment is a real empty cell and must be
+/// kept, and the live stream selection spans body text between the tables, so it must never be
+/// used as the fallback target.
 fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     let segs = s.column_segments()?;
     let cells = s.cell_range().is_some();
+    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
     let rows: Vec<(Pos, Pos)> = segs
         .iter()
         .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
-        .filter(|(a, b)| (a != b || cells) && a.path == b.path && a.story == b.story)
+        .filter(|(a, b)| (a != b || cells || table_paragraphs) && a.path == b.path && a.story == b.story)
         .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
         .collect();
     // An empty block (column mode just started) formats like a caret.
@@ -261,6 +265,13 @@ pub fn apply(s: &mut Session, f: &dyn Fn(&mut CharProps)) -> CmdResult {
     apply_to(s, target, f)
 }
 
+/// Apply a change to text only, never to a paragraph mark. A text-only style-column shading
+/// selects exact runs with no mark: writing the mark would shade (or, for No Color, clear) a
+/// paragraph mark the user did not select (#10123 review).
+pub fn apply_text_only(s: &mut Session, f: &dyn Fn(&mut CharProps)) -> CmdResult {
+    apply_to_mark(s, target, f, false)
+}
+
 /// The selection only, not the word at a caret: what highlighting formats (#4086).
 fn selection(s: &Session) -> Option<(Pos, Pos)> {
     let (a, b) = s.sel.ordered();
@@ -269,10 +280,39 @@ fn selection(s: &Session) -> Option<(Pos, Pos)> {
 
 /// [`apply`], with `target` choosing what a non-column selection formats.
 fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn Fn(&mut CharProps)) -> CmdResult {
-    // A column selection formats each row's piece.
+    apply_to_mark(s, target, f, true)
+}
+
+/// [`apply_to`], with `write_mark` deciding whether a fully covered paragraph's mark also takes
+/// the change. Text-only shading passes `false` so it never touches an unselected mark.
+fn apply_to_mark(
+    s: &mut Session,
+    target: fn(&Session) -> Option<(Pos, Pos)>,
+    f: &dyn Fn(&mut CharProps),
+    write_mark: bool,
+) -> CmdResult {
+    // A column selection formats each row's piece. A style column can reach a run inside a
+    // content-locked control, so preflight every range before the first write (#10123 round-5
+    // review, styles.rs:641). Text shading does the same at its own entry point.
     if let Some(rows) = column_rows(s) {
+        crate::cmd::para::check_ranges_unlocked(s, write_mark)?;
         for (a, b) in rows {
-            s.doc.format_range(&a, &b, f)?;
+            // `selectAllTables` can admit a collapsed cell paragraph nested past
+            // `PARA_WALK_DEPTH`, but `format_range` walks no deeper and silently skips it; the
+            // following `touch()` would still report success. Refuse the selection instead of
+            // claiming a format that was never applied (#10127 current-head review).
+            let depth = a.path.0.len().saturating_sub(1) / 3;
+            if depth > wordcraft_doc::PARA_WALK_DEPTH {
+                return Err(CmdError::Failed(format!(
+                    "selection contains a paragraph nested {depth} tables deep (limit {})",
+                    wordcraft_doc::PARA_WALK_DEPTH
+                )));
+            }
+            if write_mark {
+                s.doc.format_range(&a, &b, f)?;
+            } else {
+                s.doc.format_range_text_only(&a, &b, f)?;
+            }
             // An empty cell's paragraph only had its mark formatted: lay it out again.
             if a == b {
                 s.doc.para_mut(a.story, &a.path)?.touch();
@@ -282,7 +322,11 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
     }
     match selected_text_box(s).or_else(|| target(s)) {
         Some((a, b)) => {
-            s.doc.format_range(&a, &b, f)?;
+            if write_mark {
+                s.doc.format_range(&a, &b, f)?;
+            } else {
+                s.doc.format_range_text_only(&a, &b, f)?;
+            }
             // The word at a caret took the change: so does formatting waiting for typing (#4086).
             if s.sel.is_collapsed()
                 && let Some(pend) = s.pending.as_mut()
@@ -295,8 +339,11 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
             f(&mut pend);
             s.pending = Some(pend);
             // An empty paragraph's mark takes the formatting too (so it shows the new size).
+            // Text-only shading has an exact text range, never this caret branch; keep the
+            // empty-paragraph behaviour unchanged for the ordinary writer.
             let fpos = s.sel.focus.clone();
-            if s.doc.para_at(&fpos).is_some_and(|p| p.is_empty())
+            if write_mark
+                && s.doc.para_at(&fpos).is_some_and(|p| p.is_empty())
                 && let Ok(para) = s.doc.para_mut(fpos.story, &fpos.path)
             {
                 f(&mut para.mark);
@@ -491,6 +538,16 @@ fn resize(s: &mut Session, next: &dyn Fn(f32) -> f32) -> CmdResult {
     // Resolve against one immutable snapshot while formatting splits and normalizes runs.
     let styles = s.doc.styles.clone();
     for (a, b) in ranges {
+        // #10127 review: validate depth before formatting, same as `apply_to`:
+        // `resize` bypasses the depth guard, so a collapsed depth-17 cell would report
+        // success without changing its mark.
+        let depth = a.path.0.len().saturating_sub(1) / 3;
+        if depth > wordcraft_doc::PARA_WALK_DEPTH {
+            return Err(CmdError::Failed(format!(
+                "selection contains a paragraph nested {depth} tables deep (limit {})",
+                wordcraft_doc::PARA_WALK_DEPTH
+            )));
+        }
         for path in s.doc.paths_between(&a, &b) {
             let p = s.doc.para_mut(a.story, &path)?;
             let style = p.props.style.clone();
@@ -896,11 +953,39 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
     out
 }
 
+/// Preflight the exact range a character/paragraph writer is about to touch. A selected Heading1
+/// can hold only a text-box anchor: the selection lives in Body but `clear`/`resetChar` write to
+/// the text-box Part, which a Body-anchor preflight never sees (#10123 full review, column.rs:210).
+fn check_write_range_unlocked(s: &Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
+    let positions = s.doc.paths_between(a, b).into_iter()
+        .map(|path| Pos { story: a.story, path, off: 0 })
+        .collect::<Vec<_>>();
+    super::para::check_ranges_unlocked(s, true)?;
+    let wrappers = s.doc.locked_wrappers_at(&positions);
+    if wrappers.into_iter().any(|locked| locked) {
+        return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
+    }
+    let locked = s.doc.control_ranges(a.story).into_iter()
+        .filter(|r| !r.control.lock.can_edit())
+        .map(|r| (r.content_start(), r.end.clone()))
+        .collect::<Vec<_>>();
+    if locked.iter().any(|(cs, end)| {
+        // Compare the actual write boundaries: a selection that starts after a locked inline
+        // control in the same paragraph and ends in editable text does not touch the control
+        // (#10123 review: a path-only `control_covers_path` match wrongly refused it).
+        (&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off)
+    }) {
+        return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
+    }
+    Ok(())
+}
+
 /// `format.clear` (Clear All Formatting): direct character formatting off and the paragraphs back
 /// to Normal, for the selection or a selected text box's text; at a caret, for what's typed next.
 fn clear(s: &mut Session, _: &Value) -> CmdResult {
     match selected_text_box(s).or_else(|| target(s)) {
         Some((a, b)) => {
+            check_write_range_unlocked(s, &a, &b)?;
             s.doc.format_range(&a, &b, &|c| *c = c.cleared())?;
             // Clear Formatting also resets the paragraph to Normal.
             s.doc.format_paragraphs(&a, &b, &|p| {
@@ -921,7 +1006,10 @@ fn clear(s: &mut Session, _: &Value) -> CmdResult {
 /// Remove direct character formatting, keeping the paragraph and any character style.
 fn reset_char(s: &mut Session, _: &Value) -> CmdResult {
     match selected_text_box(s).or_else(|| target(s)) {
-        Some((a, b)) => s.doc.format_range(&a, &b, &|c| *c = CharProps { style: c.style.clone(), ..c.cleared() })?,
+        Some((a, b)) => {
+            check_write_range_unlocked(s, &a, &b)?;
+            s.doc.format_range(&a, &b, &|c| *c = CharProps { style: c.style.clone(), ..c.cleared() })?
+        },
         None => s.pending = Some(CharProps::default()),
     }
     sel_result(s)
@@ -999,7 +1087,11 @@ fn compute_state(s: &Session) -> Value {
         if all.iter().all(|r| f(r) == v0) { v0 } else { Value::Null }
     };
     // A selected text box shows its own (first) paragraph's style, like its text's formatting.
-    let at = selected_text_box(s).map_or_else(|| s.sel.focus.clone(), |(a, _)| a);
+    // For a text selection use its start, not `focus`: selecting a whole paragraph ends at the
+    // start of the NEXT paragraph (its mark is part of the selection), so `focus` there would
+    // report the following paragraph's style — a double-click on the body would highlight the
+    // heading below it, and vice versa.
+    let at = selected_text_box(s).map_or_else(|| std::cmp::min(&s.sel.anchor, &s.sel.focus).clone(), |(a, _)| a);
     let style = s.doc.para_at(&at).and_then(|p| p.props.style.clone()).unwrap_or_else(|| "Normal".into());
     let style_name = s.doc.styles.get(&style).map(|st| st.name.clone()).unwrap_or(style.clone());
     let font = same(&|r| json!(r.font));
@@ -1175,6 +1267,26 @@ mod tests {
         // #3485: A period between two digits is a decimal point, not a sentence boundary.
         assert_eq!(convert("one 3.14 apples and two 2.5 pears.", "sentence", true), "One 3.14 apples and two 2.5 pears.");
         assert_eq!(convert("pi is 3.14. next sentence.", "sentence", true), "Pi is 3.14. Next sentence.");
+    }
+
+    /// Selecting a whole paragraph puts the selection's focus at the start of the NEXT paragraph
+    /// (its mark is part of the selection). The style shown must be the selected paragraph's.
+    #[test]
+    fn a_whole_paragraph_selection_shows_its_own_style() {
+        use serde_json::json;
+
+        let mut s = crate::Session::new(wordcraft_doc::Document::from_text("body\nheading"));
+        s.run("select.text", &json!({"text": "heading"})).unwrap();
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+
+        s.run("select.text", &json!({"text": "body"})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        assert_ne!(s.sel.anchor, s.sel.focus, "the paragraph mark is included, so this is a real selection");
+        assert_eq!(super::state(&s)["style"], json!("Normal"), "a selected body paragraph must not show the heading below it");
+
+        s.run("select.text", &json!({"text": "heading"})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        assert_eq!(super::state(&s)["style"], json!("Heading1"), "a selected heading must not show the body paragraph after it");
     }
 
     #[test]
